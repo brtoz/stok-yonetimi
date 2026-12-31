@@ -1,0 +1,57 @@
+import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
+
+import { seedCategories } from '@/services/categories';
+
+import { createDb } from './createDb';
+import { migrate } from './schema';
+import type { Db, RawDriver } from './types';
+
+export const DB_NAME = 'stok.db';
+
+const listeners = new Set<() => void>();
+let version = 0;
+/** Ekranlardaki `useQuery`, her yazma işleminden sonra bununla yenilenir. */
+export const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+};
+export const getVersion = () => version;
+export const notifyChange = () => {
+  version++;
+  listeners.forEach((listener) => listener());
+};
+
+export const expoDriver = (sqlite: SQLiteDatabase): RawDriver => ({
+  exec: (sql) => sqlite.execAsync(sql),
+  run: async (sql, params) => {
+    const result = await sqlite.runAsync(sql, params);
+    return { lastId: result.lastInsertRowId, changes: result.changes };
+  },
+  all: <T>(sql: string, params: (string | number | null)[]) => sqlite.getAllAsync<T>(sql, params),
+});
+
+let current: { db: Db; sqlite: SQLiteDatabase } | null = null;
+
+export async function openAppDatabase(): Promise<Db> {
+  if (current) return current.db;
+  const sqlite = await openDatabaseAsync(DB_NAME);
+  await sqlite.execAsync('PRAGMA journal_mode = WAL').catch(() => undefined);
+  const raw = expoDriver(sqlite);
+  await migrate(raw);
+  const db = createDb(raw, notifyChange);
+  await db.tx(async (tx) => {
+    const seeded = await tx.run("INSERT OR IGNORE INTO settings (key, value) VALUES ('seeded', 'true')");
+    if (seeded.changes) await seedCategories(tx);
+  });
+  current = { db, sqlite };
+  return db;
+}
+/** Yedekleme / geri yükleme için ham bağlantı. */
+export const getSqlite = (): SQLiteDatabase => {
+  if (!current) throw new Error('Veritabanı açık değil');
+  return current.sqlite;
+};
+export const getDb = (): Db => {
+  if (!current) throw new Error('Veritabanı açık değil');
+  return current.db;
+};

@@ -1,0 +1,356 @@
+import type { RawDriver } from './types';
+
+/*
+ * Birimler (bkz. docs/MIMARI.md):
+ *   para            -> tam sayı kuruş
+ *   miktar          -> tam sayı binde bir birim (1 adet = 1000, 1,250 kg = 1250)
+ *   *_cost_x100     -> kuruşun yüzde biri (ağırlıklı ortalama hassasiyeti)
+ *   vat_rate        -> baz puan (%20 = 2000)
+ *   *_at            -> epoch milisaniye
+ *   *_day           -> kaydın yapıldığı andaki yerel gün, 'YYYY-MM-DD'
+ */
+const V1 = `
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE counters (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+
+CREATE TABLE categories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  icon TEXT NOT NULL DEFAULT 'cube-outline',
+  color TEXT NOT NULL DEFAULT '#315CEB',
+  description TEXT,
+  parent_id INTEGER REFERENCES categories(id) ON DELETE CASCADE,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_categories_parent ON categories(parent_id);
+
+CREATE TABLE products (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  search_name TEXT NOT NULL,
+  description TEXT,
+  brand TEXT,
+  image_path TEXT,
+  category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+  group_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+  unit TEXT NOT NULL DEFAULT 'adet',
+  purchase_price INTEGER NOT NULL DEFAULT 0 CHECK (purchase_price >= 0),
+  sale_price INTEGER NOT NULL DEFAULT 0 CHECK (sale_price >= 0),
+  discount_price INTEGER CHECK (discount_price IS NULL OR discount_price >= 0),
+  vat_rate INTEGER NOT NULL DEFAULT 2000 CHECK (vat_rate >= 0),
+  minimum_stock INTEGER NOT NULL DEFAULT 0,
+  maximum_stock INTEGER,
+  location TEXT,
+  stock_quantity INTEGER NOT NULL DEFAULT 0,
+  avg_cost_x100 INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_products_category ON products(category_id);
+CREATE INDEX idx_products_group ON products(group_id);
+CREATE INDEX idx_products_search ON products(search_name);
+
+CREATE TABLE product_barcodes (
+  barcode TEXT PRIMARY KEY,
+  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  is_primary INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_barcodes_product ON product_barcodes(product_id);
+CREATE UNIQUE INDEX idx_barcodes_primary ON product_barcodes(product_id) WHERE is_primary = 1;
+
+CREATE TABLE price_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('purchase','sale','discount')),
+  old_price INTEGER,
+  new_price INTEGER,
+  source TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_price_history_product ON price_history(product_id, created_at);
+
+CREATE TABLE suppliers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  contact_person TEXT, phone TEXT, email TEXT, address TEXT, tax_number TEXT, description TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE stock_movements (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  movement_type TEXT NOT NULL CHECK (movement_type IN
+    ('purchase','sale','sale_cancel','return_in','return_out','manual_in','manual_out',
+     'count_surplus','count_shortage','waste','transfer_in','transfer_out')),
+  quantity INTEGER NOT NULL CHECK (quantity <> 0),
+  unit_cost_x100 INTEGER NOT NULL,
+  cost_total INTEGER NOT NULL,
+  stock_after INTEGER NOT NULL,
+  reference_type TEXT,
+  reference_id INTEGER,
+  description TEXT,
+  day TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_movements_product ON stock_movements(product_id, id);
+CREATE INDEX idx_movements_day ON stock_movements(day);
+CREATE INDEX idx_movements_ref ON stock_movements(reference_type, reference_id);
+CREATE TRIGGER stock_movements_no_update BEFORE UPDATE ON stock_movements
+  BEGIN SELECT RAISE(ABORT, 'Stok hareketi değiştirilemez'); END;
+CREATE TRIGGER stock_movements_no_delete BEFORE DELETE ON stock_movements
+  BEGIN SELECT RAISE(ABORT, 'Stok hareketi silinemez'); END;
+
+CREATE TABLE product_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  movement_id INTEGER REFERENCES stock_movements(id),
+  batch_number TEXT,
+  expiry_date TEXT,
+  quantity INTEGER NOT NULL,
+  remaining INTEGER NOT NULL CHECK (remaining >= 0 AND remaining <= quantity),
+  unit_cost_x100 INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_batches_open ON product_batches(product_id, id) WHERE remaining > 0;
+
+CREATE TABLE purchases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL,
+  invoice_number TEXT,
+  total_amount INTEGER NOT NULL,
+  paid_amount INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0 AND paid_amount <= total_amount),
+  payment_method TEXT NOT NULL,
+  description TEXT,
+  status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed','cancelled')),
+  purchase_day TEXT NOT NULL,
+  cancelled_day TEXT,
+  cancelled_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_purchases_day ON purchases(purchase_day);
+CREATE INDEX idx_purchases_supplier ON purchases(supplier_id);
+
+CREATE TABLE purchase_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  purchase_id INTEGER NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  product_name TEXT NOT NULL,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  unit_price INTEGER NOT NULL CHECK (unit_price >= 0),
+  total_price INTEGER NOT NULL
+);
+CREATE INDEX idx_purchase_items_purchase ON purchase_items(purchase_id);
+CREATE INDEX idx_purchase_items_product ON purchase_items(product_id);
+
+CREATE TABLE sales (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  transaction_number TEXT NOT NULL UNIQUE,
+  subtotal INTEGER NOT NULL,
+  discount_amount INTEGER NOT NULL DEFAULT 0,
+  total_amount INTEGER NOT NULL CHECK (total_amount >= 0),
+  status TEXT NOT NULL DEFAULT 'completed'
+    CHECK (status IN ('completed','partially_returned','returned','cancelled')),
+  note TEXT,
+  sale_day TEXT NOT NULL,
+  sale_at INTEGER NOT NULL,
+  cancel_reason TEXT,
+  cancelled_day TEXT,
+  cancelled_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_sales_day ON sales(sale_day);
+CREATE INDEX idx_sales_cancelled_day ON sales(cancelled_day);
+
+CREATE TABLE sale_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  product_name TEXT NOT NULL,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  unit_price INTEGER NOT NULL CHECK (unit_price >= 0),
+  discount_amount INTEGER NOT NULL DEFAULT 0,
+  total_price INTEGER NOT NULL CHECK (total_price >= 0),
+  vat_rate INTEGER NOT NULL,
+  unit_cost_snapshot_x100 INTEGER NOT NULL,
+  cost_total INTEGER NOT NULL,
+  returned_quantity INTEGER NOT NULL DEFAULT 0 CHECK (returned_quantity >= 0 AND returned_quantity <= quantity)
+);
+CREATE INDEX idx_sale_items_sale ON sale_items(sale_id);
+CREATE INDEX idx_sale_items_product ON sale_items(product_id);
+
+CREATE TABLE sale_payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+  payment_method TEXT NOT NULL CHECK (payment_method IN ('cash','credit_card','debit_card','transfer','other')),
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  payment_reference TEXT
+);
+CREATE INDEX idx_sale_payments_sale ON sale_payments(sale_id);
+
+CREATE TABLE sale_returns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sale_id INTEGER NOT NULL REFERENCES sales(id),
+  reason TEXT,
+  refund_method TEXT NOT NULL CHECK (refund_method IN ('cash','credit_card','debit_card','transfer','other')),
+  total_amount INTEGER NOT NULL,
+  return_day TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_returns_day ON sale_returns(return_day);
+CREATE INDEX idx_returns_sale ON sale_returns(sale_id);
+
+CREATE TABLE sale_return_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  return_id INTEGER NOT NULL REFERENCES sale_returns(id) ON DELETE CASCADE,
+  sale_item_id INTEGER NOT NULL REFERENCES sale_items(id),
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  amount INTEGER NOT NULL,
+  discount_amount INTEGER NOT NULL,
+  cost_total INTEGER NOT NULL,
+  restockable INTEGER NOT NULL
+);
+CREATE INDEX idx_return_items_return ON sale_return_items(return_id);
+
+CREATE TABLE stock_counts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  note TEXT,
+  day TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE stock_count_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  count_id INTEGER NOT NULL REFERENCES stock_counts(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  system_quantity INTEGER NOT NULL,
+  counted_quantity INTEGER NOT NULL CHECK (counted_quantity >= 0),
+  movement_id INTEGER REFERENCES stock_movements(id)
+);
+CREATE INDEX idx_count_items_count ON stock_count_items(count_id);
+
+CREATE TABLE day_closings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  time_zone TEXT NOT NULL,
+  range_start INTEGER NOT NULL,
+  range_end INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  UNIQUE (day, revision)
+);
+
+-- POS / kasa mutabakatı. Bir rapor tek güne aittir; çok günlü dosya günlere bölünür.
+CREATE TABLE pos_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  report_day TEXT NOT NULL,
+  report_type TEXT NOT NULL CHECK (report_type IN ('pos','register')), -- pos: yalnız kart; register: tüm ödemeler
+  source TEXT NOT NULL CHECK (source IN ('xlsx','csv','manual')),
+  total_amount INTEGER NOT NULL,           -- net (iadeler düşülmüş)
+  cash_amount INTEGER NOT NULL DEFAULT 0,
+  card_amount INTEGER NOT NULL DEFAULT 0,
+  other_amount INTEGER NOT NULL DEFAULT 0,
+  refund_amount INTEGER NOT NULL DEFAULT 0, -- pozitif tutar
+  transaction_count INTEGER NOT NULL DEFAULT 0,
+  has_transactions INTEGER NOT NULL DEFAULT 0,
+  imported_file TEXT,
+  notes TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_pos_reports_day ON pos_reports(report_day);
+
+CREATE TABLE pos_transactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pos_report_id INTEGER NOT NULL REFERENCES pos_reports(id) ON DELETE CASCADE,
+  transaction_number TEXT,
+  day TEXT NOT NULL,
+  time_minutes INTEGER,                    -- gün içi dakika; dosyada saat yoksa NULL
+  amount INTEGER NOT NULL,                 -- iade ise negatif
+  method_group TEXT CHECK (method_group IN ('cash','card','other')),
+  raw_method TEXT,
+  fingerprint TEXT NOT NULL UNIQUE         -- mükerrer içe aktarmayı engeller
+);
+CREATE INDEX idx_pos_tx_day ON pos_transactions(day);
+CREATE INDEX idx_pos_tx_report ON pos_transactions(pos_report_id);
+
+CREATE TABLE reconciliation_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  pos_transaction_id INTEGER UNIQUE REFERENCES pos_transactions(id) ON DELETE CASCADE,
+  unit_key TEXT UNIQUE,                    -- uygulama tarafı: 'sale:12:card' | 'return:3:cash' | 'cancel:5:card'
+  sale_id INTEGER REFERENCES sales(id),
+  match_status TEXT NOT NULL CHECK (match_status IN
+    ('matched','amount_diff','missing_in_app','missing_in_pos','manual_review')),
+  amount_difference INTEGER NOT NULL DEFAULT 0, -- POS - uygulama
+  is_confirmed INTEGER NOT NULL DEFAULT 0,
+  candidates TEXT,                         -- önerilen unit_key listesi (JSON)
+  reason TEXT,
+  notes TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_reconciliation_day ON reconciliation_records(day);
+
+CREATE TABLE reconciliation_days (
+  day TEXT PRIMARY KEY,
+  difference_reason TEXT,
+  notes TEXT,
+  updated_at INTEGER NOT NULL
+);
+
+-- Bütün finansal raporlar bu iki görünümden hesaplanır. İptal ve iade, asıl
+-- satışı değiştirmez; gerçekleştiği güne ters işaretli satır olarak yazılır.
+CREATE VIEW sale_facts AS
+  SELECT 'sale' AS kind, s.sale_day AS day, s.sale_at AS at, s.id AS sale_id, s.id AS ref_id,
+         i.product_id, i.quantity, i.total_price AS revenue, i.discount_amount AS discount,
+         i.cost_total AS cost, i.vat_rate
+    FROM sale_items i JOIN sales s ON s.id = i.sale_id
+  UNION ALL
+  SELECT 'cancel', s.cancelled_day, s.cancelled_at, s.id, s.id,
+         i.product_id, -i.quantity, -i.total_price, -i.discount_amount, -i.cost_total, i.vat_rate
+    FROM sale_items i JOIN sales s ON s.id = i.sale_id
+   WHERE s.status = 'cancelled'
+  UNION ALL
+  SELECT 'return', r.return_day, r.created_at, r.sale_id, r.id,
+         i.product_id, -ri.quantity, -ri.amount, -ri.discount_amount,
+         CASE WHEN ri.restockable = 1 THEN -ri.cost_total ELSE 0 END, i.vat_rate
+    FROM sale_return_items ri
+    JOIN sale_returns r ON r.id = ri.return_id
+    JOIN sale_items i ON i.id = ri.sale_item_id;
+
+CREATE VIEW payment_facts AS
+  SELECT 'sale' AS kind, s.sale_day AS day, s.sale_at AS at, s.id AS sale_id, s.id AS ref_id,
+         p.payment_method, p.amount, p.payment_reference
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id
+  UNION ALL
+  SELECT 'cancel', s.cancelled_day, s.cancelled_at, s.id, s.id, p.payment_method, -p.amount, p.payment_reference
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id
+   WHERE s.status = 'cancelled'
+  UNION ALL
+  SELECT 'return', r.return_day, r.created_at, r.sale_id, r.id, r.refund_method, -r.total_amount, NULL
+    FROM sale_returns r WHERE r.total_amount > 0;
+`;
+
+const MIGRATIONS = [V1];
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+export async function migrate(raw: RawDriver): Promise<void> {
+  await raw.exec('PRAGMA foreign_keys = ON');
+  const [{ user_version: current }] = await raw.all<{ user_version: number }>('PRAGMA user_version', []);
+  if (current > SCHEMA_VERSION) {
+    throw new Error('Veritabanı bu uygulamadan daha yeni bir sürüme ait. Lütfen uygulamayı güncelleyin.');
+  }
+  for (let v = current; v < SCHEMA_VERSION; v++) {
+    await raw.exec('BEGIN IMMEDIATE');
+    try {
+      await raw.exec(MIGRATIONS[v]);
+      await raw.exec(`PRAGMA user_version = ${v + 1}`);
+      await raw.exec('COMMIT');
+    } catch (error) {
+      await raw.exec('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+  }
+}
