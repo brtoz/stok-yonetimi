@@ -126,7 +126,7 @@ const row = (amount: number, time: string | null, patch: Partial<PosRow> = {}): 
   line: 1, day: DAY, minutes: time ? Number(time.slice(0, 2)) * 60 + Number(time.slice(3)) : null, number: null, amount, group: 'card', rawMethod: null, ...patch,
 });
 const load = (rows: PosRow[], type: ReportType = 'pos', keepDuplicates = false) => importTransactions(db, { rows, type, source: 'csv', file: 'pos.csv', keepDuplicates });
-const detail = async (day = DAY) => (await getDayDetail(db, day))!;
+const detail = async (day = DAY) => (await getDayDetail(db, day, 1))!;
 const statuses = async () => (await detail()).records.map((r) => r.status);
 const dayEndAgrees = async (day = DAY) => expect((await detail(day)).difference).toBe((await buildDayEnd(db, day)).posDifference);
 
@@ -145,7 +145,7 @@ describe('içe aktarma', () => {
   it('aynı ve örtüşen dosya yalnız yeni satırları ekler; dosyadaki özdeş satırlar korunur', async () => {
     const file = [row(1000, null), row(1000, null), row(2000, '10:00', { number: '5' })];
     expect(await load(file)).toMatchObject({ added: 3, duplicates: 0 });
-    expect(await countDuplicates(db, file)).toBe(3);
+    expect(await countDuplicates(db, file, 1)).toBe(3);
     expect(await load(file)).toEqual({ days: [], added: 0, duplicates: 3 });
     expect(await load([...file, row(1000, null), row(3000, '11:00')])).toMatchObject({ added: 2, duplicates: 3 });
     expect((await detail()).pos.total).toBe(8000);
@@ -169,7 +169,7 @@ describe('içe aktarma', () => {
   });
   it('kart raporuna nakit yazılamaz, hata olursa hiçbir şey kalmaz', async () => {
     await expect(load([row(100, null), row(100, null, { group: 'cash' })])).rejects.toThrow('Kart raporu');
-    expect(await getDayDetail(db, DAY)).toBeNull();
+    expect(await getDayDetail(db, DAY, 1)).toBeNull();
   });
 });
 
@@ -224,8 +224,8 @@ describe('günün mutabakatı', () => {
     const sale = await sell('10:00', ['credit_card', 1000]);
     await load([row(1000, '10:00')]);
     await sell('15:00', ['debit_card', 700]);
-    expect(await syncDay(db, DAY)).toBe(true);
-    expect(await syncDay(db, DAY)).toBe(false);
+    expect(await syncDay(db, DAY, 1)).toBe(true);
+    expect(await syncDay(db, DAY, 1)).toBe(false);
     expect(await statuses()).toEqual(['matched', 'missing_in_pos']);
     expect((await getDashboard(db)).unresolvedPos).toBe(1);
     const ids = (await detail()).records.map((r) => r.id);
@@ -282,7 +282,7 @@ describe('kullanıcı kararları', () => {
     await linkRecord(db, r.id, `sale:${b}:card`);
     let d = await detail();
     expect(d.records.map((x) => [x.status, x.confirmed, x.unit?.saleId])).toEqual([['missing_in_pos', false, a], ['matched', true, b]]);
-    expect(await syncDay(db, DAY)).toBe(false);
+    expect(await syncDay(db, DAY, 1)).toBe(false);
     await undoRecord(db, r.id);
     d = await detail();
     expect(d.records.map((x) => x.status)).toEqual(['manual_review']);
@@ -345,10 +345,10 @@ describe('kullanıcı kararları', () => {
   it('günün fark açıklaması ve rapor silme', async () => {
     await sell('10:00', ['credit_card', 1000]);
     await load([row(1200, '14:00')]);
-    await saveDayNote(db, DAY, 'manual', 'Elden çekim');
+    await saveDayNote(db, DAY, 1, 'manual', 'Elden çekim');
     expect(await detail()).toMatchObject({ differenceReason: 'manual', differenceNotes: 'Elden çekim', difference: 200 });
     await deleteReport(db, (await detail()).reports[0].id);
-    expect(await getDayDetail(db, DAY)).toBeNull();
+    expect(await getDayDetail(db, DAY, 1)).toBeNull();
     expect((await getDashboard(db)).unresolvedPos).toBe(0);
     expect(await load([row(1200, '14:00')])).toMatchObject({ added: 1, duplicates: 0 });
     expect((await detail()).differenceReason).toBeNull();

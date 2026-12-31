@@ -48,7 +48,7 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))('tohum %i: her POS satırı
   if (!use.length) return;
   await importTransactions(db, { rows: use, type, source: 'csv' });
   const check = async () => {
-    const d = (await getDayDetail(db, '2026-12-30'))!;
+    const d = (await getDayDetail(db, '2026-12-30', 1))!;
     expect(d.records.filter((r) => r.tx).map((r) => r.tx!.id).sort((a, b) => a - b)).toEqual([...new Set(d.records.filter((r) => r.tx).map((r) => r.tx!.id))].sort((a, b) => a - b));
     expect(d.records.filter((r) => r.tx).length).toBe(use.length);
     const atoms = d.records.flatMap((r) => r.unit?.atoms ?? []);
@@ -58,7 +58,7 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))('tohum %i: her POS satırı
     if (!d.counts.manual_review && !d.records.some((r) => r.confirmed)) {
       expect(d.records.reduce((t, r) => t + r.difference, 0)).toBe(d.difference);
     }
-    expect(await syncDay(db, '2026-12-30')).toBe(false);
+    expect(await syncDay(db, '2026-12-30', 1)).toBe(false);
     return d;
   };
   for (let i = 0; i < 20; i++) {

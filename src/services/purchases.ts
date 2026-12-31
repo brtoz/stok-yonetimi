@@ -6,13 +6,16 @@ import { blankToNull } from '@/lib/text';
 
 import type { PaymentMethod } from './domain';
 import { MANUAL_PRICE_SOURCES, recordPrice } from './products';
-import { applyMovement } from './stock';
+import { getSettings } from './settings';
+import { applyMovement, getBranchStock, singlePiece } from './stock';
 
 export type PaymentState = 'paid' | 'partial' | 'unpaid';
 export const PAYMENT_STATE_LABELS: Record<PaymentState, string> = { paid: 'Ödendi', partial: 'Kısmi ödendi', unpaid: 'Ödenmedi' };
 
 export interface Purchase {
   id: number;
+  branch_id: number;
+  branch_name: string;
   supplier_id: number | null;
   supplier_name: string | null;
   invoice_number: string | null;
@@ -36,13 +39,17 @@ export interface PurchaseItem {
   quantity: number;
   unit_price: number;
   total_price: number;
+  batch_number: string | null;
+  expiry_date: Day | null;
 }
 export const paymentState = (p: Pick<Purchase, 'total_amount' | 'paid_amount'>): PaymentState =>
   p.paid_amount >= p.total_amount ? 'paid' : p.paid_amount > 0 ? 'partial' : 'unpaid';
 
 export interface PurchaseInput {
   /** `totalPrice`: faturadaki satır toplamı; birim fiyat kuruşa yuvarlandığında tutar buradan alınır. */
-  items: { productId: number; quantity: number; unitPrice: number; totalPrice?: number }[];
+  items: { productId: number; quantity: number; unitPrice: number; totalPrice?: number; expiryDate?: Day | null; batchNumber?: string | null }[];
+  /** Verilmezse etkin şube */
+  branchId?: number;
   supplierId?: number | null;
   invoiceNumber?: string;
   paymentMethod: PaymentMethod;
@@ -72,6 +79,7 @@ export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
     const paid = input.paidAmount ?? total;
     if (!Number.isSafeInteger(paid) || paid < 0 || paid > total) throw new AppError('Ödenen tutar 0 ile toplam tutar arasında olmalıdır.');
     const invoice = blankToNull(input.invoiceNumber);
+    const branchId = input.branchId ?? (await getSettings(tx)).activeBranchId;
     if (invoice && input.supplierId) {
       const same = await tx.get(
         "SELECT id FROM purchases WHERE supplier_id = ? AND invoice_number = ? AND status = 'completed'", [input.supplierId, invoice]);
@@ -79,18 +87,19 @@ export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
     }
 
     const { lastId: id } = await tx.run(
-      `INSERT INTO purchases (supplier_id, invoice_number, total_amount, paid_amount, payment_method, description, purchase_day, created_at)
-       VALUES (?,?,?,?,?,?,?,?)`,
-      [input.supplierId ?? null, invoice, total, paid, input.paymentMethod, blankToNull(input.description), day, Date.now()],
+      `INSERT INTO purchases (branch_id, supplier_id, invoice_number, total_amount, paid_amount, payment_method, description, purchase_day, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      [branchId, input.supplierId ?? null, invoice, total, paid, input.paymentMethod, blankToNull(input.description), day, Date.now()],
     );
     for (const item of input.items) {
+      const cost = unitCostX100(item.quantity, item.unitPrice, itemTotal(item));
       await applyMovement(tx, {
-        productId: item.productId, type: 'purchase', quantity: item.quantity, unitCostX100: unitCostX100(item.quantity, item.unitPrice, itemTotal(item)),
+        productId: item.productId, branchId, type: 'purchase', quantity: item.quantity, unitCostX100: cost, pieces: [singlePiece(item.quantity, cost, item)],
         referenceType: 'purchase', referenceId: id,
       });
       const product = (await tx.get<{ name: string; purchase_price: number }>('SELECT name, purchase_price FROM products WHERE id = ?', [item.productId]))!;
-      await tx.run('INSERT INTO purchase_items (purchase_id, product_id, product_name, quantity, unit_price, total_price) VALUES (?,?,?,?,?,?)', [
-        id, item.productId, product.name, item.quantity, item.unitPrice, itemTotal(item),
+      await tx.run('INSERT INTO purchase_items (purchase_id, product_id, product_name, quantity, unit_price, total_price, batch_number, expiry_date) VALUES (?,?,?,?,?,?,?,?)', [
+        id, item.productId, product.name, item.quantity, item.unitPrice, itemTotal(item), blankToNull(item.batchNumber), item.expiryDate || null,
       ]);
       // Geç girilen eski tarihli fatura, daha yeni bir alışın fiyatını ezmez.
       const newer = await tx.get(
@@ -107,18 +116,17 @@ export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
 /** Alışı ters hareketle iptal eder. Malın bir kısmı satıldıysa ve stok yetmiyorsa reddedilir. */
 export function cancelPurchase(db: Db, id: number): Promise<void> {
   return db.tx(async (tx) => {
-    const purchase = await tx.get<{ status: string }>('SELECT status FROM purchases WHERE id = ?', [id]);
+    const purchase = await tx.get<{ status: string; branch_id: number }>('SELECT status, branch_id FROM purchases WHERE id = ?', [id]);
     if (!purchase) throw new AppError('Alış bulunamadı.', 'not_found');
     if (purchase.status !== 'completed') throw new AppError('Bu alış zaten iptal edilmiş.');
     const items = await tx.all<PurchaseItem>(
       'SELECT * FROM purchase_items WHERE purchase_id = ?', [id]);
     for (const item of items) {
-      const current = (await tx.get<{ stock_quantity: number }>('SELECT stock_quantity FROM products WHERE id = ?', [item.product_id]))!;
-      if (current.stock_quantity < item.quantity) {
+      if ((await getBranchStock(tx, item.product_id, purchase.branch_id)) < item.quantity) {
         throw new AppError(`${item.product_name}: alınan miktarın bir kısmı stoktan çıkmış, alış iptal edilemez.`, 'insufficient_stock');
       }
       await applyMovement(tx, {
-        productId: item.product_id, type: 'return_out', quantity: -item.quantity, unitCostX100: unitCostX100(item.quantity, item.unit_price, item.total_price),
+        productId: item.product_id, branchId: purchase.branch_id, type: 'return_out', quantity: -item.quantity, unitCostX100: unitCostX100(item.quantity, item.unit_price, item.total_price),
         referenceType: 'purchase_cancel', referenceId: id, preferPurchaseId: id, description: `Alış #${id} iptali`,
       });
     }
@@ -151,12 +159,12 @@ export async function payPurchase(db: Db, id: number, amount: number): Promise<v
   });
 }
 
-const SELECT = `SELECT p.*, s.name AS supplier_name,
+const SELECT = `SELECT p.*, br.name AS branch_name, s.name AS supplier_name,
    (SELECT COUNT(*) FROM purchase_items i WHERE i.purchase_id = p.id) AS item_count,
    (SELECT group_concat(product_name, ', ') FROM purchase_items i WHERE i.purchase_id = p.id) AS item_names
-  FROM purchases p LEFT JOIN suppliers s ON s.id = p.supplier_id`;
+  FROM purchases p JOIN branches br ON br.id = p.branch_id LEFT JOIN suppliers s ON s.id = p.supplier_id`;
 
-export interface PurchaseFilter { range?: DayRange; supplierId?: number }
+export interface PurchaseFilter { range?: DayRange; supplierId?: number; branchId?: number }
 function purchaseWhere(filter: PurchaseFilter) {
   const where = ['1 = 1'];
   const params: SqlValue[] = [];
@@ -167,6 +175,10 @@ function purchaseWhere(filter: PurchaseFilter) {
   if (filter.supplierId) {
     where.push('p.supplier_id = ?');
     params.push(filter.supplierId);
+  }
+  if (filter.branchId) {
+    where.push('p.branch_id = ?');
+    params.push(filter.branchId);
   }
   return { sql: where.join(' AND '), params };
 }

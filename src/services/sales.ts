@@ -6,7 +6,8 @@ import { allocate, formatMoney, formatQty, lineTotal } from '@/lib/numbers';
 import { blankToNull, likePattern, searchKey } from '@/lib/text';
 
 import type { PaymentMethod, SaleStatus } from './domain';
-import { applyMovement } from './stock';
+import { getSettings } from './settings';
+import { applyMovement, soldPieces } from './stock';
 
 export interface SaleLineInput {
   productId: number;
@@ -27,6 +28,8 @@ export interface SaleInput {
   discount?: number;
   payments: PaymentInput[];
   note?: string;
+  /** Verilmezse etkin şube */
+  branchId?: number;
 }
 
 /** Sepet toplamları; ekran ve kayıt aynı hesabı kullanır. */
@@ -40,6 +43,8 @@ export function calculateCart(items: SaleLineInput[], discount = 0) {
 
 export interface Sale {
   id: number;
+  branch_id: number;
+  branch_name: string;
   transaction_number: string;
   subtotal: number;
   discount_amount: number;
@@ -102,9 +107,10 @@ export function createSale(db: Db, input: SaleInput): Promise<number> {
 
     const now = Date.now();
     const day = toDay(now);
+    const branchId = input.branchId ?? (await getSettings(tx)).activeBranchId;
     const { lastId: id } = await tx.run(
-      `INSERT INTO sales (transaction_number, subtotal, discount_amount, total_amount, note, sale_day, sale_at, created_at) VALUES (?,?,?,?,?,?,?,?)`,
-      [await nextTransactionNumber(tx, day), cart.subtotal, cart.discountTotal, cart.total, blankToNull(input.note), day, now, now],
+      `INSERT INTO sales (branch_id, transaction_number, subtotal, discount_amount, total_amount, note, sale_day, sale_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+      [branchId, await nextTransactionNumber(tx, day), cart.subtotal, cart.discountTotal, cart.total, blankToNull(input.note), day, now, now],
     );
     const shares = allocate(discount, cart.lineNet);
     for (const [index, item] of input.items.entries()) {
@@ -112,7 +118,7 @@ export function createSale(db: Db, input: SaleInput): Promise<number> {
       if (!product) throw new AppError('Ürün bulunamadı.', 'not_found');
       if (!product.is_active) throw new AppError(`${product.name} pasif durumda, satılamaz.`);
       const movement = await applyMovement(tx, {
-        productId: item.productId, type: 'sale', quantity: -item.quantity, referenceType: 'sale', referenceId: id, now,
+        productId: item.productId, branchId, type: 'sale', quantity: -item.quantity, referenceType: 'sale', referenceId: id, now,
       });
       await tx.run(
         `INSERT INTO sale_items (sale_id, product_id, product_name, quantity, unit_price, discount_amount, total_price, vat_rate, unit_cost_snapshot_x100, cost_total)
@@ -137,9 +143,13 @@ export function cancelSale(db: Db, id: number, reason?: string): Promise<void> {
     if (sale.status !== 'completed') throw new AppError('İadesi olan satış iptal edilemez; kalan ürünleri iade alın.');
     const items = await tx.all<SaleItem>('SELECT * FROM sale_items WHERE sale_id = ?', [id]);
     const now = Date.now();
+    const done = new Map<number, number>();
     for (const item of items) {
+      const skip = done.get(item.product_id) ?? 0;
+      done.set(item.product_id, skip + item.quantity);
       await applyMovement(tx, {
-        productId: item.product_id, type: 'sale_cancel', quantity: item.quantity, unitCostX100: item.unit_cost_snapshot_x100,
+        productId: item.product_id, branchId: sale.branch_id, type: 'sale_cancel', quantity: item.quantity, unitCostX100: item.unit_cost_snapshot_x100,
+        pieces: await soldPieces(tx, id, item.product_id, skip, item.quantity, item.unit_cost_snapshot_x100),
         referenceType: 'sale_cancel', referenceId: id, description: `${sale.transaction_number} iptali`, now,
       });
     }
@@ -154,6 +164,8 @@ export interface ReturnInput {
   items: { saleItemId: number; quantity: number; /** false: hasarlı, tekrar satılamaz */ restockable: boolean }[];
   reason?: string;
   refundMethod: PaymentMethod;
+  /** Malın ve paranın geri alındığı şube; verilmezse satışın şubesi */
+  branchId?: number;
 }
 /** Kuruş kaybı olmasın diye tutar, kümülatif iade oranlarının farkı olarak bulunur. */
 export function refundShare(total: number, quantity: number, alreadyReturned: number, returning: number): number {
@@ -167,9 +179,10 @@ export function createReturn(db: Db, input: ReturnInput): Promise<number> {
     if (sale.status === 'cancelled') throw new AppError('İptal edilmiş satıştan iade alınamaz.');
     if (!input.items.length) throw new AppError('İade edilecek ürün seçin.');
     const now = Date.now();
+    const branchId = input.branchId ?? sale.branch_id;
     const { lastId: returnId } = await tx.run(
-      'INSERT INTO sale_returns (sale_id, reason, refund_method, total_amount, return_day, created_at) VALUES (?,?,?,0,?,?)',
-      [input.saleId, blankToNull(input.reason), input.refundMethod, toDay(now), now],
+      'INSERT INTO sale_returns (branch_id, sale_id, reason, refund_method, total_amount, return_day, created_at) VALUES (?,?,?,?,0,?,?)',
+      [branchId, input.saleId, blankToNull(input.reason), input.refundMethod, toDay(now), now],
     );
     let total = 0;
     for (const line of input.items) {
@@ -186,10 +199,12 @@ export function createReturn(db: Db, input: ReturnInput): Promise<number> {
         'INSERT INTO sale_return_items (return_id, sale_item_id, quantity, amount, discount_amount, cost_total, restockable) VALUES (?,?,?,?,?,?,?)',
         [returnId, item.id, line.quantity, amount, share(item.discount_amount), share(item.cost_total), line.restockable ? 1 : 0],
       );
+      const before = await tx.get<{ n: number }>('SELECT SUM(returned_quantity) AS n FROM sale_items WHERE sale_id = ? AND product_id = ?', [input.saleId, item.product_id]);
       await tx.run('UPDATE sale_items SET returned_quantity = returned_quantity + ? WHERE id = ?', [line.quantity, item.id]);
       if (line.restockable) {
         await applyMovement(tx, {
-          productId: item.product_id, type: 'return_in', quantity: line.quantity, unitCostX100: item.unit_cost_snapshot_x100,
+          productId: item.product_id, branchId, type: 'return_in', quantity: line.quantity, unitCostX100: item.unit_cost_snapshot_x100,
+          pieces: await soldPieces(tx, input.saleId, item.product_id, before!.n, line.quantity, item.unit_cost_snapshot_x100),
           referenceType: 'sale_return', referenceId: returnId, description: `${sale.transaction_number} iadesi`, now,
         });
       }
@@ -201,12 +216,12 @@ export function createReturn(db: Db, input: ReturnInput): Promise<number> {
   });
 }
 
-const SELECT = `SELECT s.*,
+const SELECT = `SELECT s.*, br.name AS branch_name,
    (SELECT COUNT(*) FROM sale_items i WHERE i.sale_id = s.id) AS item_count,
    (SELECT group_concat(product_name, ', ') FROM sale_items i WHERE i.sale_id = s.id) AS item_names,
    COALESCE((SELECT group_concat(DISTINCT payment_method) FROM sale_payments p WHERE p.sale_id = s.id), '') AS payment_methods,
    (SELECT COALESCE(SUM(total_amount),0) FROM sale_returns r WHERE r.sale_id = s.id) AS returned_amount
-  FROM sales s`;
+  FROM sales s JOIN branches br ON br.id = s.branch_id`;
 
 export interface SaleFilter {
   range?: DayRange;
@@ -216,6 +231,7 @@ export interface SaleFilter {
   /** İşlem no, ürün adı, barkod veya POS slip no */
   search?: string;
   productId?: number;
+  branchId?: number;
 }
 function saleWhere(filter: SaleFilter) {
   const where = ['1 = 1'];
@@ -227,6 +243,10 @@ function saleWhere(filter: SaleFilter) {
   if (filter.status) {
     where.push('s.status = ?');
     params.push(filter.status);
+  }
+  if (filter.branchId) {
+    where.push('s.branch_id = ?');
+    params.push(filter.branchId);
   }
   if (filter.returnable) where.push("s.status IN ('completed','partially_returned')");
   if (filter.productId) {
@@ -275,12 +295,16 @@ export interface SaleReturnRow {
   return_day: Day;
   created_at: number;
 }
-export function listReturns(db: Db, filter: { saleId?: number; range?: DayRange } = {}): Promise<SaleReturnRow[]> {
+export function listReturns(db: Db, filter: { saleId?: number; range?: DayRange; branchId?: number } = {}): Promise<SaleReturnRow[]> {
   const where = ['1 = 1'];
   const params: SqlValue[] = [];
   if (filter.saleId) {
     where.push('r.sale_id = ?');
     params.push(filter.saleId);
+  }
+  if (filter.branchId) {
+    where.push('r.branch_id = ?');
+    params.push(filter.branchId);
   }
   if (filter.range) {
     where.push('r.return_day BETWEEN ? AND ?');

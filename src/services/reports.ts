@@ -8,6 +8,12 @@ import { getSettings, type Settings } from './settings';
  * Bütün rakamlar `sale_facts` ve `payment_facts` görünümlerinden gelir:
  * satış (+), iptal (−, iptal günü), iade (−, iade günü).
  */
+/** Tarih aralığı ve isteğe bağlı şube; şube verilmezse bütün işletme. */
+export interface Scope extends DayRange { branchId?: number }
+/** `BETWEEN ? AND ? AND BRANCH` sorgularının parametreleri */
+export const scopeParams = (s: Scope): (string | number | null)[] => [s.from, s.to, s.branchId ?? null, s.branchId ?? null];
+export const inBranch = (column: string) => `(? IS NULL OR ${column} = ?)`;
+
 const PROFIT: Record<Settings['profitVat'], string> = {
   included: '(f.revenue - f.cost)',
   excluded: 'CAST(ROUND((f.revenue - f.cost) * 10000.0 / (10000 + f.vat_rate)) AS INTEGER)',
@@ -37,17 +43,17 @@ export interface SalesSummary {
   groups: Record<MethodGroup, number>;
 }
 
-export async function getSalesSummary(db: Db, range: DayRange): Promise<SalesSummary> {
-  const params = [range.from, range.to];
+export async function getSalesSummary(db: Db, range: Scope): Promise<SalesSummary> {
+  const params = scopeParams(range);
   const profit = await profitSql(db);
   const kinds = await db.all<{ kind: string; refs: number; revenue: number; quantity: number; discount: number; cost: number; profit: number }>(
     `SELECT f.kind, COUNT(DISTINCT f.ref_id) AS refs, SUM(f.revenue) AS revenue, SUM(f.quantity) AS quantity,
             SUM(f.discount) AS discount, SUM(f.cost) AS cost, SUM(${profit}) AS profit
-       FROM sale_facts f WHERE f.day BETWEEN ? AND ? GROUP BY f.kind`, params);
+       FROM sale_facts f WHERE f.day BETWEEN ? AND ? AND ${inBranch('f.branch_id')} GROUP BY f.kind`, params);
   const methods = await db.all<{ payment_method: PaymentMethod; amount: number }>(
-    'SELECT payment_method, SUM(amount) AS amount FROM payment_facts WHERE day BETWEEN ? AND ? GROUP BY payment_method', params);
+    `SELECT payment_method, SUM(amount) AS amount FROM payment_facts WHERE day BETWEEN ? AND ? AND ${inBranch('branch_id')} GROUP BY payment_method`, params);
   const purchases = await db.get<{ total: number }>(
-    "SELECT COALESCE(SUM(total_amount),0) AS total FROM purchases WHERE status = 'completed' AND purchase_day BETWEEN ? AND ?", params);
+    `SELECT COALESCE(SUM(total_amount),0) AS total FROM purchases WHERE status = 'completed' AND purchase_day BETWEEN ? AND ? AND ${inBranch('branch_id')}`, params);
 
   const of = (kind: string) => kinds.find((k) => k.kind === kind);
   const sum = (key: 'revenue' | 'quantity' | 'discount' | 'cost' | 'profit') => kinds.reduce((t, k) => t + k[key], 0);
@@ -79,12 +85,12 @@ export async function getSalesSummary(db: Db, range: DayRange): Promise<SalesSum
 }
 
 /** Marjın paydası, kârla aynı KDV esasına göre alınır. */
-async function marginOf(db: Db, range: DayRange, netSales: number, profit: number): Promise<number | null> {
+async function marginOf(db: Db, range: Scope, netSales: number, profit: number): Promise<number | null> {
   let base = netSales;
   if ((await getSettings(db)).profitVat === 'excluded') {
     base = (await db.get<{ v: number }>(
-      'SELECT COALESCE(SUM(f.revenue * 10000.0 / (10000 + f.vat_rate)), 0) AS v FROM sale_facts f WHERE f.day BETWEEN ? AND ?',
-      [range.from, range.to]))!.v;
+      `SELECT COALESCE(SUM(f.revenue * 10000.0 / (10000 + f.vat_rate)), 0) AS v FROM sale_facts f WHERE f.day BETWEEN ? AND ? AND ${inBranch('f.branch_id')}`,
+      scopeParams(range)))!.v;
   }
   return base > 0 ? (profit / base) * 100 : null;
 }
@@ -111,10 +117,10 @@ function bucketKeys(range: DayRange, bucket: Bucket): Day[] {
 }
 
 /** Ciro ve kâr serisi; satışsız dilimler 0 olarak yer alır. */
-export async function getSalesSeries(db: Db, range: DayRange, bucket: Bucket): Promise<SeriesPoint[]> {
+export async function getSalesSeries(db: Db, range: Scope, bucket: Bucket): Promise<SeriesPoint[]> {
   const rows = await db.all<{ day: Day; revenue: number; profit: number }>(
-    `SELECT f.day, SUM(f.revenue) AS revenue, SUM(${await profitSql(db)}) AS profit FROM sale_facts f WHERE f.day BETWEEN ? AND ? GROUP BY f.day`,
-    [range.from, range.to]);
+    `SELECT f.day, SUM(f.revenue) AS revenue, SUM(${await profitSql(db)}) AS profit FROM sale_facts f WHERE f.day BETWEEN ? AND ? AND ${inBranch('f.branch_id')} GROUP BY f.day`,
+    scopeParams(range));
   const points = new Map(bucketKeys(range, bucket).map((key) => [key, { key, label: bucketLabel(key, bucket), revenue: 0, profit: 0 }]));
   for (const row of rows) {
     const point = points.get(bucketKey(row.day, bucket))!;
@@ -138,7 +144,7 @@ export interface ProductSalesRow {
   profit: number;
 }
 export async function getProductSales(
-  db: Db, range: DayRange, options: { order?: 'revenue' | 'best' | 'worst' | 'profit'; limit?: number; includeUnsold?: boolean } = {},
+  db: Db, range: Scope, options: { order?: 'revenue' | 'best' | 'worst' | 'profit'; limit?: number; includeUnsold?: boolean } = {},
 ): Promise<ProductSalesRow[]> {
   const order = { revenue: 'revenue DESC', best: 'quantity DESC', worst: 'quantity ASC', profit: 'profit DESC' }[options.order ?? 'revenue'];
   const rows = await db.all<Omit<ProductSalesRow, 'average_price'>>(
@@ -146,12 +152,12 @@ export async function getProductSales(
             COALESCE(SUM(f.quantity),0) AS quantity, COALESCE(SUM(f.revenue),0) AS revenue,
             COALESCE(SUM(f.cost),0) AS cost, COALESCE(SUM(${await profitSql(db)}),0) AS profit
        FROM products p
-       ${options.includeUnsold ? 'LEFT' : ''} JOIN sale_facts f ON f.product_id = p.id AND f.day BETWEEN ? AND ?
+       ${options.includeUnsold ? 'LEFT' : ''} JOIN sale_facts f ON f.product_id = p.id AND f.day BETWEEN ? AND ? AND ${inBranch('f.branch_id')}
        LEFT JOIN product_barcodes b ON b.product_id = p.id AND b.is_primary = 1
        LEFT JOIN categories c ON c.id = p.category_id
       ${options.includeUnsold ? 'WHERE p.is_active = 1 OR f.product_id IS NOT NULL' : ''}
       GROUP BY p.id ORDER BY ${order}, p.search_name LIMIT ?`,
-    [range.from, range.to, options.limit ?? -1]);
+    [...scopeParams(range), options.limit ?? -1]);
   return rows.map((r) => ({ ...r, average_price: r.quantity > 0 ? Math.round((r.revenue * 1000) / r.quantity) : 0 }));
 }
 
@@ -164,13 +170,13 @@ export interface CategorySalesRow {
   profit: number;
 }
 /** Ürünün bugünkü kategorisine göre gruplanır. */
-export async function getCategorySales(db: Db, range: DayRange): Promise<CategorySalesRow[]> {
+export async function getCategorySales(db: Db, range: Scope): Promise<CategorySalesRow[]> {
   return db.all<CategorySalesRow>(
     `SELECT c.id AS category_id, COALESCE(c.name, 'Kategorisiz') AS name, COALESCE(c.color, '#6B7280') AS color,
             SUM(f.quantity) AS quantity, SUM(f.revenue) AS revenue, SUM(${await profitSql(db)}) AS profit
        FROM sale_facts f JOIN products p ON p.id = f.product_id LEFT JOIN categories c ON c.id = p.category_id
-      WHERE f.day BETWEEN ? AND ? GROUP BY c.id ORDER BY revenue DESC`,
-    [range.from, range.to]);
+      WHERE f.day BETWEEN ? AND ? AND ${inBranch('f.branch_id')} GROUP BY c.id ORDER BY revenue DESC`,
+    scopeParams(range));
 }
 
 export interface StockReport {
@@ -181,23 +187,27 @@ export interface StockReport {
   costValue: number;
   saleValue: number;
 }
-export async function getStockReport(db: Db): Promise<StockReport> {
+/** Şube verilirse miktar ve değer o şubenin stokuna göredir; kritik seviye her zaman işletme toplamına bakar. */
+export async function getStockReport(db: Db, branchId?: number): Promise<StockReport> {
   return (await db.get<StockReport>(
     `SELECT COUNT(*) AS productCount,
-            COALESCE(SUM(stock_quantity <= 0),0) AS outCount,
+            COALESCE(SUM(q <= 0),0) AS outCount,
             COALESCE(SUM(stock_quantity > 0 AND minimum_stock > 0 AND stock_quantity <= minimum_stock),0) AS criticalCount,
-            CAST(ROUND(COALESCE(SUM(MAX(stock_quantity,0) * 1.0 * avg_cost_x100 / 100000),0)) AS INTEGER) AS costValue,
-            CAST(ROUND(COALESCE(SUM(MAX(stock_quantity,0) * 1.0 * COALESCE(discount_price, sale_price) / 1000),0)) AS INTEGER) AS saleValue
-       FROM products WHERE is_active = 1`))!;
+            CAST(ROUND(COALESCE(SUM(MAX(q,0) * 1.0 * avg_cost_x100 / 100000),0)) AS INTEGER) AS costValue,
+            CAST(ROUND(COALESCE(SUM(MAX(q,0) * 1.0 * COALESCE(discount_price, sale_price) / 1000),0)) AS INTEGER) AS saleValue
+       FROM (SELECT p.*, CASE WHEN ? IS NULL THEN p.stock_quantity ELSE COALESCE(s.quantity, 0) END AS q
+               FROM products p LEFT JOIN product_stock s ON s.product_id = p.id AND s.branch_id = ? WHERE p.is_active = 1)`,
+    [branchId ?? null, branchId ?? null]))!;
 }
 
 export interface StockSeriesPoint { key: Day; label: string; incoming: number; outgoing: number }
 /** Stok değişimi: dilim başına giren ve çıkan malın maliyet değeri (farklı birimler toplanabilsin diye tutar). */
-export async function getStockSeries(db: Db, range: DayRange, bucket: Bucket): Promise<StockSeriesPoint[]> {
+export async function getStockSeries(db: Db, range: Scope, bucket: Bucket): Promise<StockSeriesPoint[]> {
   const rows = await db.all<{ day: Day; incoming: number; outgoing: number }>(
     `SELECT day, SUM(CASE WHEN quantity > 0 THEN cost_total ELSE 0 END) AS incoming,
             SUM(CASE WHEN quantity < 0 THEN cost_total ELSE 0 END) AS outgoing
-       FROM stock_movements WHERE day BETWEEN ? AND ? GROUP BY day`, [range.from, range.to]);
+       FROM stock_movements WHERE day BETWEEN ? AND ? AND ${inBranch('branch_id')}
+        AND (? IS NOT NULL OR movement_type NOT IN ('transfer_in','transfer_out')) GROUP BY day`, [...scopeParams(range), range.branchId ?? null]);
   const points = new Map(bucketKeys(range, bucket).map((key) => [key, { key, label: bucketLabel(key, bucket), incoming: 0, outgoing: 0 }]));
   for (const row of rows) {
     const point = points.get(bucketKey(row.day, bucket))!;
@@ -216,17 +226,19 @@ export interface Dashboard {
   /** Çözülmemiş mutabakat kaydı sayısı */
   unresolvedPos: number;
 }
-export async function getDashboard(db: Db): Promise<Dashboard> {
+export async function getDashboard(db: Db, branchId?: number): Promise<Dashboard> {
   const today = toDay();
-  const stock = await getStockReport(db);
-  const total = await db.get<{ q: number }>('SELECT COALESCE(SUM(MAX(stock_quantity,0)),0) AS q FROM products WHERE is_active = 1');
-  const pos = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM reconciliation_records WHERE is_confirmed = 0 AND match_status <> 'matched'");
+  const stock = await getStockReport(db, branchId);
+  const total = await db.get<{ q: number }>(`SELECT COALESCE(SUM(MAX(s.quantity,0)),0) AS q FROM product_stock s JOIN products p ON p.id = s.product_id WHERE p.is_active = 1 AND ${inBranch('s.branch_id')}`,
+    [branchId ?? null, branchId ?? null]);
+  const pos = await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM reconciliation_records WHERE is_confirmed = 0 AND match_status <> 'matched' AND ${inBranch('branch_id')}`,
+    [branchId ?? null, branchId ?? null]);
   return {
     productCount: stock.productCount,
     outCount: stock.outCount,
     criticalCount: stock.criticalCount,
     stockQuantity: total!.q,
-    today: await getSalesSummary(db, { from: today, to: today }),
+    today: await getSalesSummary(db, { from: today, to: today, branchId }),
     unresolvedPos: pos!.n,
   };
 }

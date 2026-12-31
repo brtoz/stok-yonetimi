@@ -4,6 +4,7 @@ import { AppError } from '@/lib/errors';
 import { blankToNull } from '@/lib/text';
 import { getPosTotals, type PosTotals } from '@/services/dayEnd';
 import { methodGroup, type MethodGroup, type PaymentMethod } from '@/services/domain';
+import { getSettings } from '@/services/settings';
 
 import { buildUnits, matchTransactions, suggestByTime, type EngineTx, type Fact, type MatchStatus, type Outcome, type Unit } from './engine';
 import { withFingerprints, type PosRow, type ReportType } from './parse';
@@ -22,6 +23,7 @@ export const reasonLabel = (value: string | null) => REASONS.find((r) => r.value
 
 export interface PosReport {
   id: number;
+  branch_id: number;
   report_day: Day;
   report_type: ReportType;
   source: 'xlsx' | 'csv' | 'manual';
@@ -60,25 +62,30 @@ async function refreshReport(tx: Db, id: number): Promise<void> {
           FROM pos_transactions WHERE pos_report_id = ?) WHERE id = ?`, [id, id]);
 }
 
+/** İki şubenin birbirine benzeyen satırları mükerrer sayılmasın; ilk şubede ön ek yoktur (V1 kayıtlarıyla uyum). */
+const branchPrefix = (branchId: number) => (branchId === 1 ? '' : `s${branchId}:`);
+
 /** Bu satırlardan daha önce aktarılmış olanların parmak izleri */
-async function existingFingerprints(db: Db, rows: PosRow[]): Promise<Set<string>> {
+async function existingFingerprints(db: Db, rows: PosRow[], branchId: number): Promise<Set<string>> {
   const days = [...new Set(rows.map((r) => r.day))];
   const found = new Set<string>();
   for (let i = 0; i < days.length; i += 200) {
     const part = days.slice(i, i + 200);
-    const stored = await db.all<{ fingerprint: string }>(`SELECT fingerprint FROM pos_transactions WHERE day IN (${part.map(() => '?').join(',')})`, part);
-    stored.forEach((r) => found.add(r.fingerprint));
+    const stored = await db.all<{ fingerprint: string }>(`SELECT fingerprint FROM pos_transactions WHERE branch_id = ? AND day IN (${part.map(() => '?').join(',')})`, [branchId, ...part]);
+    stored.forEach((r) => found.add(branchId === 1 ? r.fingerprint : r.fingerprint.slice(branchPrefix(branchId).length)));
   }
   return found;
 }
-export async function countDuplicates(db: Db, rows: PosRow[]): Promise<number> {
-  const existing = await existingFingerprints(db, rows);
+export async function countDuplicates(db: Db, rows: PosRow[], branchId: number): Promise<number> {
+  const existing = await existingFingerprints(db, rows, branchId);
   return withFingerprints(rows).filter((r) => existing.has(`${r.base}|${r.occurrence}`)).length;
 }
 
 export interface ImportInput {
   rows: PosRow[];
   type: ReportType;
+  /** Raporun ait olduğu şube; verilmezse etkin şube */
+  branchId?: number;
   source: 'xlsx' | 'csv';
   file?: string;
   /** true: aynı görünen satırlar başka bir cihazdan geliyor, yine de ekle */
@@ -90,7 +97,8 @@ export interface ImportResult { days: { day: Day; added: number }[]; added: numb
 export async function importTransactions(db: Db, input: ImportInput): Promise<ImportResult> {
   if (!input.rows.length) throw new AppError('Aktarılacak satır yok.');
   return db.tx(async (tx): Promise<ImportResult> => {
-    const existing = await existingFingerprints(tx, input.rows);
+    const branchId = input.branchId ?? (await getSettings(tx)).activeBranchId;
+    const existing = await existingFingerprints(tx, input.rows, branchId);
     let duplicates = 0;
     const byDay = new Map<Day, (PosRow & { fingerprint: string })[]>();
     for (const row of withFingerprints(input.rows)) {
@@ -111,18 +119,18 @@ export async function importTransactions(db: Db, input: ImportInput): Promise<Im
     for (const day of [...byDay.keys()].sort()) {
       const rows = byDay.get(day)!;
       const { lastId } = await tx.run(
-        'INSERT INTO pos_reports (report_day, report_type, source, total_amount, has_transactions, imported_file, created_at) VALUES (?,?,?,0,1,?,?)',
-        [day, input.type, input.source, blankToNull(input.file), Date.now()]);
+        'INSERT INTO pos_reports (branch_id, report_day, report_type, source, total_amount, has_transactions, imported_file, created_at) VALUES (?,?,?,?,0,1,?,?)',
+        [branchId, day, input.type, input.source, blankToNull(input.file), Date.now()]);
       for (let i = 0; i < rows.length; i += 100) {
         const part = rows.slice(i, i + 100);
         await tx.run(
-          `INSERT INTO pos_transactions (pos_report_id, transaction_number, day, time_minutes, amount, method_group, raw_method, fingerprint) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?)').join(',')}`,
-          part.flatMap((r): SqlValue[] => [lastId, r.number, r.day, r.minutes, r.amount, input.type === 'pos' ? 'card' : r.group, r.rawMethod, r.fingerprint]));
+          `INSERT INTO pos_transactions (branch_id, pos_report_id, transaction_number, day, time_minutes, amount, method_group, raw_method, fingerprint) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?)').join(',')}`,
+          part.flatMap((r): SqlValue[] => [branchId, lastId, r.number, r.day, r.minutes, r.amount, input.type === 'pos' ? 'card' : r.group, r.rawMethod, branchPrefix(branchId) + r.fingerprint]));
       }
       await refreshReport(tx, lastId);
       days.push({ day, added: rows.length });
     }
-    for (const { day } of days) await writeDay(tx, day);
+    for (const { day } of days) await writeDay(tx, day, branchId);
     return { days, duplicates, added: days.reduce((n, d) => n + d.added, 0) };
   });
 }
@@ -130,6 +138,8 @@ export async function importTransactions(db: Db, input: ImportInput): Promise<Im
 export interface ManualReport {
   day: Day;
   type: ReportType;
+  /** Verilmezse etkin şube */
+  branchId?: number;
   /** Net tutarlar (iadeler düşülmüş). Kasa raporunda dağılım bilinmiyorsa null bırakılır. */
   total: number;
   cash?: number | null;
@@ -150,11 +160,12 @@ export async function saveManualReport(db: Db, input: ManualReport): Promise<num
   if (refund < 0 || count < 0) throw new AppError('İade tutarı ve işlem sayısı eksi olamaz.');
   if (known && cash + card + other !== input.total) throw new AppError('Nakit, kart ve diğer tutarların toplamı rapor toplamına eşit olmalıdır.');
   return db.tx(async (tx) => {
+    const branchId = input.branchId ?? (await getSettings(tx)).activeBranchId;
     const { lastId } = await tx.run(
-      `INSERT INTO pos_reports (report_day, report_type, source, total_amount, cash_amount, card_amount, other_amount, refund_amount, transaction_count, has_transactions, notes, created_at)
-       VALUES (?,?,'manual',?,?,?,?,?,?,0,?,?)`,
-      [input.day, input.type, input.total, cash, card, other, refund, count, blankToNull(input.notes), Date.now()]);
-    await writeDay(tx, input.day);
+      `INSERT INTO pos_reports (branch_id, report_day, report_type, source, total_amount, cash_amount, card_amount, other_amount, refund_amount, transaction_count, has_transactions, notes, created_at)
+       VALUES (?,?,?,'manual',?,?,?,?,?,?,0,?,?)`,
+      [branchId, input.day, input.type, input.total, cash, card, other, refund, count, blankToNull(input.notes), Date.now()]);
+    await writeDay(tx, input.day, branchId);
     return lastId;
   });
 }
@@ -165,9 +176,9 @@ export function deleteReport(db: Db, id: number): Promise<void> {
     if (!report) throw new AppError('Rapor bulunamadı.', 'not_found');
     // Satırlar ve onlara bağlı eşleştirmeler FK ile silinir
     await tx.run('DELETE FROM pos_reports WHERE id = ?', [id]);
-    await writeDay(tx, report.report_day);
-    if (!(await tx.get('SELECT 1 AS x FROM pos_reports WHERE report_day = ?', [report.report_day]))) {
-      await tx.run('DELETE FROM reconciliation_days WHERE day = ?', [report.report_day]);
+    await writeDay(tx, report.report_day, report.branch_id);
+    if (!(await tx.get('SELECT 1 AS x FROM pos_reports WHERE report_day = ? AND branch_id = ?', [report.report_day, report.branch_id]))) {
+      await tx.run('DELETE FROM reconciliation_days WHERE day = ? AND branch_id = ?', [report.report_day, report.branch_id]);
     }
   });
 }
@@ -175,12 +186,12 @@ export function deleteReport(db: Db, id: number): Promise<void> {
 /* ---------- Eşleştirme ---------- */
 
 /** Günün ödeme hareketleri. Aynı gün iptal edilen satış iki yönde de sayılmaz. */
-export async function getUnits(db: Db, day: Day): Promise<Unit[]> {
+export async function getUnits(db: Db, day: Day, branchId: number): Promise<Unit[]> {
   const rows = await db.all<{ kind: Fact['kind']; ref_id: number; sale_id: number; payment_method: PaymentMethod; amount: number; payment_reference: string | null; at: number; transaction_number: string }>(
     `SELECT f.kind, f.ref_id, f.sale_id, f.payment_method, f.amount, f.payment_reference, f.at, s.transaction_number
        FROM payment_facts f JOIN sales s ON s.id = f.sale_id
-      WHERE f.day = ? AND NOT (f.kind IN ('sale','cancel') AND s.status = 'cancelled' AND s.cancelled_day = s.sale_day)
-      ORDER BY f.at, f.kind, f.ref_id, f.payment_method, f.amount, f.payment_reference`, [day]);
+      WHERE f.day = ? AND f.branch_id = ? AND NOT (f.kind IN ('sale','cancel') AND s.status = 'cancelled' AND s.cancelled_day = s.sale_day)
+      ORDER BY f.at, f.kind, f.ref_id, f.payment_method, f.amount, f.payment_reference`, [day, branchId]);
   return buildUnits(rows.map((r) => {
     const at = new Date(r.at);
     return {
@@ -190,12 +201,12 @@ export async function getUnits(db: Db, day: Day): Promise<Unit[]> {
   }));
 }
 
-const getTransactions = (db: Db, day: Day) =>
+const getTransactions = (db: Db, day: Day, branchId: number) =>
   db.all<PosTransaction>(
     `SELECT id, pos_report_id AS reportId, transaction_number AS number, time_minutes AS minutes, amount, method_group AS "group", raw_method AS rawMethod
-       FROM pos_transactions WHERE day = ? ORDER BY COALESCE(time_minutes, 1440), id`, [day]);
-const getReports = (db: Db, day: Day) => db.all<PosReport>('SELECT * FROM pos_reports WHERE report_day = ? ORDER BY id', [day]);
-const getRecords = (db: Db, day: Day) => db.all<RecordRow>('SELECT * FROM reconciliation_records WHERE day = ? ORDER BY id', [day]);
+       FROM pos_transactions WHERE day = ? AND branch_id = ? ORDER BY COALESCE(time_minutes, 1440), id`, [day, branchId]);
+const getReports = (db: Db, day: Day, branchId: number) => db.all<PosReport>('SELECT * FROM pos_reports WHERE report_day = ? AND branch_id = ? ORDER BY id', [day, branchId]);
+const getRecords = (db: Db, day: Day, branchId: number) => db.all<RecordRow>('SELECT * FROM reconciliation_records WHERE day = ? AND branch_id = ? ORDER BY id', [day, branchId]);
 
 interface DayState {
   reports: PosReport[];
@@ -207,10 +218,10 @@ interface DayState {
   /** Yalnız toplam içeren rapor var: karşılığı bulunamayan satışa "POS'ta yok" denemez */
   hasTotalsOnly: boolean;
 }
-async function loadState(db: Db, day: Day): Promise<DayState> {
-  const reports = await getReports(db, day);
+async function loadState(db: Db, day: Day, branchId: number): Promise<DayState> {
+  const reports = await getReports(db, day, branchId);
   return {
-    reports, txs: await getTransactions(db, day), units: await getUnits(db, day), records: await getRecords(db, day),
+    reports, txs: await getTransactions(db, day, branchId), units: await getUnits(db, day, branchId), records: await getRecords(db, day, branchId),
     coversAll: reports.some((r) => r.report_type === 'register'), hasTotalsOnly: reports.some((r) => !r.has_transactions),
   };
 }
@@ -250,21 +261,21 @@ function planDay(state: DayState): Plan {
 }
 const candidateJson = (o: Outcome) => (o.candidates.length ? JSON.stringify(o.candidates) : null);
 
-async function writeDay(tx: Db, day: Day): Promise<void> {
-  const { insert, remove } = planDay(await loadState(tx, day));
+async function writeDay(tx: Db, day: Day, branchId: number): Promise<void> {
+  const { insert, remove } = planDay(await loadState(tx, day, branchId));
   for (const id of remove) await tx.run('DELETE FROM reconciliation_records WHERE id = ?', [id]);
   for (const o of insert) {
     await tx.run(
-      'INSERT INTO reconciliation_records (day, pos_transaction_id, unit_key, sale_id, match_status, amount_difference, candidates, created_at) VALUES (?,?,?,?,?,?,?,?)',
-      [day, o.posId, o.unitKey, o.saleId, o.status, o.difference, candidateJson(o), Date.now()]);
+      'INSERT INTO reconciliation_records (branch_id, day, pos_transaction_id, unit_key, sale_id, match_status, amount_difference, candidates, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      [branchId, day, o.posId, o.unitKey, o.saleId, o.status, o.difference, candidateJson(o), Date.now()]);
   }
 }
 
 /** Satış veya rapor değiştiyse günü yeniden eşleştirir. Değişiklik yoksa hiçbir şey yazmaz (ekran döngüye girmez). */
-export async function syncDay(db: Db, day: Day): Promise<boolean> {
-  const plan = planDay(await loadState(db, day));
+export async function syncDay(db: Db, day: Day, branchId: number): Promise<boolean> {
+  const plan = planDay(await loadState(db, day, branchId));
   if (!plan.insert.length && !plan.remove.length) return false;
-  await db.tx((tx) => writeDay(tx, day));
+  await db.tx((tx) => writeDay(tx, day, branchId));
   return true;
 }
 
@@ -284,6 +295,7 @@ export interface MatchRecord {
 export interface Totals { total: number; cash: number; card: number; other: number }
 export interface DayDetail {
   day: Day;
+  branchId: number;
   reports: PosReport[];
   coversAll: boolean;
   hasTransactions: boolean;
@@ -314,12 +326,12 @@ const appTotals = (units: Unit[], coversAll: boolean): Totals => {
 const compared = (pos: PosTotals) => (pos.coversAll ? pos.total : pos.card);
 
 /** Günü gerekiyorsa yeniden eşleştirir ve ekran için birleştirir. Raporu olmayan gün için null. */
-export async function getDayDetail(db: Db, day: Day): Promise<DayDetail | null> {
-  await syncDay(db, day);
-  const state = await loadState(db, day);
-  const pos = await getPosTotals(db, day);
+export async function getDayDetail(db: Db, day: Day, branchId: number): Promise<DayDetail | null> {
+  await syncDay(db, day, branchId);
+  const state = await loadState(db, day, branchId);
+  const pos = await getPosTotals(db, day, branchId);
   if (!pos || !state.reports.length) return null;
-  const note = await db.get<{ difference_reason: Reason | null; notes: string | null }>('SELECT * FROM reconciliation_days WHERE day = ?', [day]);
+  const note = await db.get<{ difference_reason: Reason | null; notes: string | null }>('SELECT * FROM reconciliation_days WHERE day = ? AND branch_id = ?', [day, branchId]);
   const units = new Map(state.units.map((u) => [u.key, u]));
   const txs = new Map(state.txs.map((t) => [t.id, t]));
   const records = state.records.map((r): MatchRecord => ({
@@ -337,7 +349,7 @@ export async function getDayDetail(db: Db, day: Day): Promise<DayDetail | null> 
   const reviews = records.filter((r) => r.status === 'manual_review' && !r.confirmed && r.tx);
   const recordOf = new Map(reviews.map((r) => [r.tx!.id, r.id]));
   return {
-    day, reports: state.reports, coversAll: state.coversAll, hasTransactions: state.txs.length > 0, hasTotalsOnly: state.hasTotalsOnly,
+    day, branchId, reports: state.reports, coversAll: state.coversAll, hasTransactions: state.txs.length > 0, hasTotalsOnly: state.hasTotalsOnly,
     mixedTypes: state.coversAll && state.reports.some((r) => r.report_type === 'pos'),
     pos, app, difference: compared(pos) - app.total, unknownMethod: compared(pos) - (pos.coversAll ? pos.cash + pos.card + pos.other : pos.card),
     records, counts, unlinked: { count: unlinked.length, total: unlinked.reduce((n, u) => n + u.amount, 0) },
@@ -349,6 +361,8 @@ const minuteOf = (r: MatchRecord) => r.tx?.minutes ?? r.unit?.minutes ?? r.candi
 
 export interface PosDay {
   day: Day;
+  branchId: number;
+  branchName: string;
   coversAll: boolean;
   hasTransactions: boolean;
   posTotal: number;
@@ -358,14 +372,16 @@ export interface PosDay {
   explained: boolean;
 }
 /** Raporu olan günler, yeniden eskiye. Listelenen günlerin sonuçları da güncellenir. */
-export async function listPosDays(db: Db, limit: number): Promise<{ days: PosDay[]; hasMore: boolean }> {
-  const found = await db.all<{ day: Day }>('SELECT DISTINCT report_day AS day FROM pos_reports ORDER BY report_day DESC LIMIT ?', [limit + 1]);
+export async function listPosDays(db: Db, limit: number, branchId?: number): Promise<{ days: PosDay[]; hasMore: boolean }> {
+  const found = await db.all<{ day: Day; branch_id: number; name: string }>(
+    `SELECT DISTINCT r.report_day AS day, r.branch_id, b.name FROM pos_reports r JOIN branches b ON b.id = r.branch_id
+      WHERE ? IS NULL OR r.branch_id = ? ORDER BY r.report_day DESC, r.branch_id LIMIT ?`, [branchId ?? null, branchId ?? null, limit + 1]);
   const days: PosDay[] = [];
-  for (const { day } of found.slice(0, limit)) {
-    const detail = await getDayDetail(db, day);
+  for (const { day, branch_id, name } of found.slice(0, limit)) {
+    const detail = await getDayDetail(db, day, branch_id);
     if (!detail) continue;
     days.push({
-      day, coversAll: detail.coversAll, hasTransactions: detail.hasTransactions, posTotal: compared(detail.pos), appTotal: detail.app.total,
+      day, branchId: branch_id, branchName: name, coversAll: detail.coversAll, hasTransactions: detail.hasTransactions, posTotal: compared(detail.pos), appTotal: detail.app.total,
       difference: detail.difference, unresolved: detail.counts.unresolved, explained: !!detail.differenceReason,
     });
   }
@@ -374,8 +390,8 @@ export async function listPosDays(db: Db, limit: number): Promise<{ days: PosDay
 
 /* ---------- Kullanıcı kararları ---------- */
 
-async function requireRecord(tx: Db, id: number): Promise<RecordRow & { day: Day }> {
-  const record = await tx.get<RecordRow & { day: Day }>('SELECT * FROM reconciliation_records WHERE id = ?', [id]);
+async function requireRecord(tx: Db, id: number): Promise<RecordRow & { day: Day; branch_id: number }> {
+  const record = await tx.get<RecordRow & { day: Day; branch_id: number }>('SELECT * FROM reconciliation_records WHERE id = ?', [id]);
   if (!record) throw new AppError('Kayıt değişti. Liste yenilendi, tekrar seçin.', 'not_found');
   return record;
 }
@@ -383,14 +399,14 @@ const requireReason = (reason: Reason) => {
   if (!REASONS.some((r) => r.value === reason)) throw new AppError('Bir neden seçin.');
 };
 
-async function linkInTx(tx: Db, recordId: number, unitKey: string, reason: Reason | null, notes?: string): Promise<Day> {
+async function linkInTx(tx: Db, recordId: number, unitKey: string, reason: Reason | null, notes?: string): Promise<{ day: Day; branch_id: number }> {
   const record = await requireRecord(tx, recordId);
   if (record.pos_transaction_id === null) throw new AppError('Yalnızca POS satırı bir satışla eşleştirilebilir.');
   const row = (await tx.get<{ amount: number }>('SELECT amount FROM pos_transactions WHERE id = ?', [record.pos_transaction_id]))!;
-  const units = await getUnits(tx, record.day);
+  const units = await getUnits(tx, record.day, record.branch_id);
   const unit = units.find((u) => u.key === unitKey);
   if (!unit) throw new AppError(`Seçilen kayıt ${formatDay(record.day)} gününde artık yok.`);
-  for (const other of await getRecords(tx, record.day)) {
+  for (const other of await getRecords(tx, record.day, record.branch_id)) {
     const held = other.unit_key === null || other.id === recordId ? undefined : units.find((u) => u.key === other.unit_key);
     if (!held?.atoms.some((a) => unit.atoms.includes(a))) continue;
     if (other.is_confirmed && other.pos_transaction_id !== null) throw new AppError('Seçilen satış başka bir POS satırıyla eşleştirilmiş. Önce onu geri alın.');
@@ -401,18 +417,24 @@ async function linkInTx(tx: Db, recordId: number, unitKey: string, reason: Reaso
   await tx.run(
     'UPDATE reconciliation_records SET unit_key = ?, sale_id = ?, match_status = ?, amount_difference = ?, is_confirmed = 1, candidates = NULL, reason = ?, notes = ? WHERE id = ?',
     [unit.key, unit.saleId, difference ? 'amount_diff' : 'matched', difference, reason, blankToNull(notes), recordId]);
-  return record.day;
+  return record;
 }
 
 /** POS satırını seçilen uygulama kaydına bağlar ve onaylar. */
 export function linkRecord(db: Db, recordId: number, unitKey: string, reason: Reason | null = null, notes?: string): Promise<void> {
-  return db.tx(async (tx) => writeDay(tx, await linkInTx(tx, recordId, unitKey, reason, notes)));
+  return db.tx(async (tx) => {
+    const { day, branch_id } = await linkInTx(tx, recordId, unitKey, reason, notes);
+    await writeDay(tx, day, branch_id);
+  });
 }
 export function linkMany(db: Db, pairs: { recordId: number; unitKey: string }[]): Promise<number> {
   return db.tx(async (tx) => {
-    const days = new Set<Day>();
-    for (const pair of pairs) days.add(await linkInTx(tx, pair.recordId, pair.unitKey, null));
-    for (const day of days) await writeDay(tx, day);
+    const days = new Map<string, { day: Day; branch_id: number }>();
+    for (const pair of pairs) {
+      const { day, branch_id } = await linkInTx(tx, pair.recordId, pair.unitKey, null);
+      days.set(`${day}|${branch_id}`, { day, branch_id });
+    }
+    for (const { day, branch_id } of days.values()) await writeDay(tx, day, branch_id);
     return pairs.length;
   });
 }
@@ -431,7 +453,7 @@ export function explainRecord(db: Db, recordId: number, reason: Reason, notes?: 
         "UPDATE reconciliation_records SET match_status = 'missing_in_app', unit_key = NULL, sale_id = NULL, candidates = NULL, amount_difference = ? WHERE id = ?", [row.amount, recordId]);
     }
     await tx.run('UPDATE reconciliation_records SET is_confirmed = 1, reason = ?, notes = ? WHERE id = ?', [reason, blankToNull(notes), recordId]);
-    await writeDay(tx, record.day);
+    await writeDay(tx, record.day, record.branch_id);
   });
 }
 
@@ -441,16 +463,16 @@ export function undoRecord(db: Db, recordId: number): Promise<void> {
     const record = await requireRecord(tx, recordId);
     if (!record.is_confirmed) throw new AppError('Bu kayıtta geri alınacak bir karar yok.');
     await tx.run('DELETE FROM reconciliation_records WHERE id = ?', [recordId]);
-    await writeDay(tx, record.day);
+    await writeDay(tx, record.day, record.branch_id);
   });
 }
 
-export async function saveDayNote(db: Db, day: Day, reason: Reason | null, notes?: string): Promise<void> {
+export async function saveDayNote(db: Db, day: Day, branchId: number, reason: Reason | null, notes?: string): Promise<void> {
   if (reason) requireReason(reason);
   const text = blankToNull(notes);
-  if (!reason && !text) return void (await db.run('DELETE FROM reconciliation_days WHERE day = ?', [day]));
+  if (!reason && !text) return void (await db.run('DELETE FROM reconciliation_days WHERE day = ? AND branch_id = ?', [day, branchId]));
   await db.run(
-    `INSERT INTO reconciliation_days (day, difference_reason, notes, updated_at) VALUES (?,?,?,?)
-     ON CONFLICT(day) DO UPDATE SET difference_reason = excluded.difference_reason, notes = excluded.notes, updated_at = excluded.updated_at`,
-    [day, reason, text, Date.now()]);
+    `INSERT INTO reconciliation_days (day, branch_id, difference_reason, notes, updated_at) VALUES (?,?,?,?,?)
+     ON CONFLICT(day, branch_id) DO UPDATE SET difference_reason = excluded.difference_reason, notes = excluded.notes, updated_at = excluded.updated_at`,
+    [day, branchId, reason, text, Date.now()]);
 }

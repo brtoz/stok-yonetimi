@@ -4,6 +4,8 @@ import type { PaymentMethod } from '@/services/domain';
 import { createProduct, getProduct, type ProductInput } from '@/services/products';
 import { createPurchase } from '@/services/purchases';
 import { calculateCart, cancelSale, createReturn, createSale, getSaleItems } from '@/services/sales';
+import { saveBranch, transferStock } from '@/services/branches';
+import { addDays, toDay } from '@/lib/dates';
 import { saveSupplier } from '@/services/suppliers';
 
 /** Yalnızca geliştirmede: `/?demo` ile açılan web önizlemesini 30 günlük örnek veriyle doldurur. */
@@ -54,6 +56,16 @@ export async function seedDemo(db: Db): Promise<void> {
       }
     }
     Date.now = realNow;
+    // Faz 5: farklı SKT'li partiler ve depo
+    const today = toDay();
+    const dated: [number, number, string][] = [[4, -3, 'S-101'], [4, 0, 'S-102'], [4, 6, 'S-103'], [5, 12, 'P-7'], [0, 45, 'C-22'], [1, 90, 'K-9']];
+    await createPurchase(db, {
+      items: dated.map(([index, days, batchNumber]) => ({ productId: ids[index], quantity: index === 5 ? 2500 : 6000, unitPrice: 3000, expiryDate: addDays(today, days), batchNumber })),
+      supplierId: supplier, invoiceNumber: 'EGE-1002', paymentMethod: 'cash', paidAmount: 0,
+    });
+    await db.run('UPDATE products SET track_expiry = 1 WHERE id IN (?,?)', [ids[4], ids[5]]);
+    const depot = await saveBranch(db, { name: 'Arka depo', kind: 'warehouse' });
+    await transferStock(db, { fromBranchId: 1, toBranchId: depot, items: [{ productId: ids[2], quantity: 20_000 }, { productId: ids[4], quantity: 5000 }], note: 'Depoya kaldırıldı' });
     await db.run('UPDATE products SET minimum_stock = 80000 WHERE id = ?', [ids[1]]);
   } finally {
     Date.now = realNow;

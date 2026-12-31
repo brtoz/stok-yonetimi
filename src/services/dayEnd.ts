@@ -1,9 +1,9 @@
 import type { Db } from '@/db/types';
-import { dayBounds, isDay, timeZoneLabel, toDay, type Day, type DayRange } from '@/lib/dates';
+import { dayBounds, isDay, timeZoneLabel, toDay, type Day } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { blankToNull } from '@/lib/text';
 
-import { getCategorySales, getProductSales, getSalesSummary, type CategorySalesRow, type ProductSalesRow, type SalesSummary } from './reports';
+import { getCategorySales, getProductSales, getSalesSummary, inBranch, scopeParams, type CategorySalesRow, type ProductSalesRow, type SalesSummary, type Scope } from './reports';
 import { getSettings, methodNote } from './settings';
 
 export interface PosTotals {
@@ -18,6 +18,11 @@ export interface PosTotals {
 }
 export interface DayEndData {
   day: Day;
+  /** null: bütün şubeler. Şube desteğinden önceki arşivlerde bu alanlar yoktur. */
+  branchId?: number | null;
+  branchName?: string | null;
+  /** POS raporu yüklenmiş şubeler */
+  posBranchIds?: number[];
   timeZone: string;
   rangeStart: number;
   rangeEnd: number;
@@ -32,6 +37,8 @@ export interface DayEndData {
 export interface DayClosing {
   id: number;
   day: Day;
+  /** 0: bütün şubeler */
+  branch_id: number;
   revision: number;
   time_zone: string;
   range_start: number;
@@ -41,7 +48,7 @@ export interface DayClosing {
   data: DayEndData;
 }
 
-type TypeTotals = Omit<PosTotals, 'coversAll'> & { day: Day; report_type: 'pos' | 'register' };
+type TypeTotals = Omit<PosTotals, 'coversAll'> & { day: Day; branch_id: number; report_type: 'pos' | 'register' };
 
 /**
  * Kasa raporu kartlı satışları da içerir. Aynı günün kart raporu ona eklenmez;
@@ -63,26 +70,48 @@ function combine(rows: TypeTotals[]): PosTotals | null {
 }
 const pick = ({ reportCount, total, cash, card, other, refund }: TypeTotals) => ({ reportCount, total, cash, card, other, refund });
 
-/** Raporu olan günlerin POS/kasa toplamları */
-export async function getPosTotalsByDay(db: Db, range: DayRange): Promise<Map<Day, PosTotals>> {
+/** Raporu olan gün ve şubelerin POS/kasa toplamları. Kart/kasa birleştirmesi şube içinde yapılır. */
+export async function getPosBranchTotals(db: Db, scope: Scope): Promise<{ day: Day; branchId: number; pos: PosTotals }[]> {
   const rows = await db.all<TypeTotals>(
-    `SELECT report_day AS day, report_type, COUNT(*) AS reportCount, SUM(total_amount) AS total, SUM(cash_amount) AS cash,
+    `SELECT report_day AS day, branch_id, report_type, COUNT(*) AS reportCount, SUM(total_amount) AS total, SUM(cash_amount) AS cash,
             SUM(card_amount) AS card, SUM(other_amount) AS other, SUM(refund_amount) AS refund
-       FROM pos_reports WHERE report_day BETWEEN ? AND ? GROUP BY report_day, report_type`, [range.from, range.to]);
-  const days = new Map<Day, PosTotals>();
-  for (const day of new Set(rows.map((r) => r.day))) days.set(day, combine(rows.filter((r) => r.day === day))!);
-  return days;
+       FROM pos_reports WHERE report_day BETWEEN ? AND ? AND ${inBranch('branch_id')} GROUP BY report_day, branch_id, report_type
+      ORDER BY report_day, branch_id`, scopeParams(scope));
+  const groups = new Map<string, TypeTotals[]>();
+  for (const row of rows) {
+    const key = `${row.day}|${row.branch_id}`;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  return [...groups.values()].map((list) => ({ day: list[0].day, branchId: list[0].branch_id, pos: combine(list)! }));
 }
-export const getPosTotals = async (db: Db, day: Day): Promise<PosTotals | null> => (await getPosTotalsByDay(db, { from: day, to: day })).get(day) ?? null;
+export const getPosTotals = async (db: Db, day: Day, branchId: number): Promise<PosTotals | null> =>
+  (await getPosBranchTotals(db, { from: day, to: day, branchId }))[0]?.pos ?? null;
 
 export const posDifference = (pos: PosTotals, summary: Pick<SalesSummary, 'groups'>): number =>
   pos.coversAll ? pos.total - (summary.groups.cash + summary.groups.card + summary.groups.other) : pos.card - summary.groups.card;
 
+/**
+ * Günün POS toplamı ve farkı. Birden fazla şubede her şube kendi satışıyla
+ * karşılaştırılır; raporu olmayan şubenin satışı farka katılmaz.
+ */
+export async function getPosComparison(db: Db, day: Day, branchId?: number): Promise<{ pos: PosTotals; difference: number; branchIds: number[] } | null> {
+  const parts = await getPosBranchTotals(db, { from: day, to: day, branchId });
+  if (!parts.length) return null;
+  let difference = 0;
+  const pos: PosTotals = { reportCount: 0, coversAll: parts.every((p) => p.pos.coversAll), total: 0, cash: 0, card: 0, other: 0, refund: 0 };
+  for (const part of parts) {
+    difference += posDifference(part.pos, await getSalesSummary(db, { from: day, to: day, branchId: part.branchId }));
+    for (const key of ['reportCount', 'total', 'cash', 'card', 'other', 'refund'] as const) pos[key] += part.pos[key];
+  }
+  return { pos, difference, branchIds: parts.map((p) => p.branchId) };
+}
+
 /** Canlı gün sonu verisi (arşivlemeden). */
-export async function buildDayEnd(db: Db, day: Day): Promise<DayEndData> {
-  const range = { from: day, to: day };
+export async function buildDayEnd(db: Db, day: Day, branchId?: number): Promise<DayEndData> {
+  const range = { from: day, to: day, branchId };
   const summary = await getSalesSummary(db, range);
-  const pos = await getPosTotals(db, day);
+  const comparison = await getPosComparison(db, day, branchId);
+  const branch = branchId ? await db.get<{ name: string }>('SELECT name FROM branches WHERE id = ?', [branchId]) : null;
   const { start, end } = dayBounds(day);
   return {
     day,
@@ -93,20 +122,23 @@ export async function buildDayEnd(db: Db, day: Day): Promise<DayEndData> {
     summary,
     products: await getProductSales(db, range),
     categories: await getCategorySales(db, range),
-    pos,
-    posDifference: pos && posDifference(pos, summary),
+    branchId: branchId ?? null,
+    branchName: branch?.name ?? null,
+    pos: comparison?.pos ?? null,
+    posDifference: comparison?.difference ?? null,
+    posBranchIds: comparison?.branchIds ?? [],
   };
 }
 
 /** Raporu arşivler. Stok ve satışlara dokunmaz; aynı gün yeniden kapatılırsa yeni revizyon açılır. */
-export function closeDay(db: Db, day: Day, note?: string): Promise<number> {
+export function closeDay(db: Db, day: Day, note?: string, branchId?: number): Promise<number> {
   return db.tx(async (tx) => {
     if (!isDay(day) || day > toDay()) throw new AppError('Gelecek bir gün için gün sonu alınamaz.');
-    const data = await buildDayEnd(tx, day);
-    const last = await tx.get<{ r: number }>('SELECT COALESCE(MAX(revision),0) AS r FROM day_closings WHERE day = ?', [day]);
+    const data = await buildDayEnd(tx, day, branchId);
+    const last = await tx.get<{ r: number }>('SELECT COALESCE(MAX(revision),0) AS r FROM day_closings WHERE day = ? AND branch_id = ?', [day, branchId ?? 0]);
     const { lastId } = await tx.run(
-      'INSERT INTO day_closings (day, revision, time_zone, range_start, range_end, payload, note, created_at) VALUES (?,?,?,?,?,?,?,?)',
-      [day, last!.r + 1, data.timeZone, data.rangeStart, data.rangeEnd, JSON.stringify(data), blankToNull(note), Date.now()]);
+      'INSERT INTO day_closings (day, branch_id, revision, time_zone, range_start, range_end, payload, note, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      [day, branchId ?? 0, last!.r + 1, data.timeZone, data.rangeStart, data.rangeEnd, JSON.stringify(data), blankToNull(note), Date.now()]);
     return lastId;
   });
 }

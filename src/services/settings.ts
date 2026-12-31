@@ -8,6 +8,30 @@ export interface Settings {
   profitVat: 'included' | 'excluded';
   allowNegativeStock: boolean;
   defaultVatRate: number;
+  /** Satış, alış, sayım ve stok düzeltmelerinin yazıldığı şube */
+  activeBranchId: number;
+  /** Üründe özel süre yoksa SKT uyarısı kaç gün önce başlar */
+  expiryAlertDays: number;
+  /** Bildirim gönderilsin mi (tür seçimleri aşağıda) */
+  notificationsEnabled: boolean;
+  notifyCritical: boolean;
+  notifyOut: boolean;
+  notifyExpirySoon: boolean;
+  notifyExpiryToday: boolean;
+  notifyDayEnd: boolean;
+  notifyPos: boolean;
+  notifyPrice: boolean;
+  /** 'SS:DD' — SKT ve POS bildirimlerinin saati */
+  notifyTime: string;
+  /** 'SS:DD' — gün sonu hatırlatması */
+  dayEndTime: string;
+  /** Google Drive'a günlük otomatik yedek */
+  driveAuto: boolean;
+  driveWifiOnly: boolean;
+  /** Drive'da tutulacak yedek sayısı */
+  driveKeep: number;
+  driveLastAt: number | null;
+  driveLastError: string | null;
 }
 export const DEFAULT_SETTINGS: Settings = {
   businessName: '',
@@ -15,6 +39,23 @@ export const DEFAULT_SETTINGS: Settings = {
   profitVat: 'included',
   allowNegativeStock: false,
   defaultVatRate: 2000,
+  activeBranchId: 1,
+  expiryAlertDays: 14,
+  notificationsEnabled: false,
+  notifyCritical: true,
+  notifyOut: true,
+  notifyExpirySoon: true,
+  notifyExpiryToday: true,
+  notifyDayEnd: true,
+  notifyPos: true,
+  notifyPrice: false,
+  notifyTime: '09:00',
+  dayEndTime: '21:00',
+  driveAuto: false,
+  driveWifiOnly: true,
+  driveKeep: 7,
+  driveLastAt: null,
+  driveLastError: null,
 };
 
 export async function getSettings(db: Db): Promise<Settings> {
@@ -45,5 +86,5 @@ export async function updateSettings(db: Db, patch: Partial<Settings>): Promise<
 
 /** Rapor ekranlarında ve dışa aktarımlarda gösterilen yöntem açıklaması. */
 export const methodNote = (s: Settings): string =>
-  `Maliyet: ${s.costMethod === 'fifo' ? 'FIFO (ilk giren ilk çıkar)' : 'ağırlıklı ortalama'}, satış anında kaydedilir. ` +
+  `Maliyet: ${s.costMethod === 'fifo' ? 'parti maliyeti (son kullanma tarihi yakın olan, yoksa ilk giren önce çıkar)' : 'ağırlıklı ortalama'}, satış anında kaydedilir. ` +
   `Kâr: ${s.profitVat === 'included' ? 'KDV dahil tutarlarla' : 'KDV ayrıştırılarak'} hesaplanır.`;

@@ -32,8 +32,14 @@ export const expoDriver = (sqlite: SQLiteDatabase): RawDriver => ({
 
 let current: { db: AppDb; sqlite: SQLiteDatabase } | null = null;
 
-export async function openAppDatabase(): Promise<Db> {
-  if (current) return current.db;
+let opening: Promise<Db> | null = null;
+
+/** Ekran ve arka plan görevi aynı anda açsa da tek bağlantı kurulur. */
+export function openAppDatabase(): Promise<Db> {
+  opening ??= open().catch((error) => { opening = null; throw error; });
+  return opening;
+}
+async function open(): Promise<Db> {
   const sqlite = await openDatabaseAsync(DB_NAME);
   await sqlite.execAsync('PRAGMA journal_mode = WAL').catch(() => undefined);
   const raw = expoDriver(sqlite);

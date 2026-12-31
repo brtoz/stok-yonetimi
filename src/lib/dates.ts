@@ -65,3 +65,28 @@ export function timeZoneLabel(at: number = Date.now()): string {
   }
   return zone ? `${zone} (${offset})` : offset;
 }
+
+/** Yazarken noktaları koyar: 311227 → 31.12.27 */
+export const maskDay = (text: string): string => {
+  if (/[^\d.]/.test(text) || text.includes('.')) return text.replace(/[/\-\s]/g, '.').replace(/[^\d.]/g, '').slice(0, 10);
+  const d = text.slice(0, 8);
+  return d.length <= 4 ? d : `${d.slice(0, 2)}.${d.slice(2, 4)}.${d.slice(4)}`;
+};
+/** 31.12.2027, 31.12.27, 311227; yalnız ay/yıl yazan ambalajda 12.2027 veya 1227 → ayın son günü. Geçersizse null. */
+export function parseDayText(text: string): Day | null {
+  const t = text.trim();
+  if (isDay(t)) return t;
+  const parts = /^\d+$/.test(t)
+    ? t.length === 4 ? [t.slice(0, 2), t.slice(2)] : t.length === 6 || t.length === 8 ? [t.slice(0, 2), t.slice(2, 4), t.slice(4)] : []
+    : t.split(/[./-]/).filter(Boolean);
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => !/^\d{1,4}$/.test(p))) return null;
+  const year = parts[parts.length - 1];
+  if (year.length !== 2 && year.length !== 4) return null;
+  const y = year.length === 2 ? `20${year}` : year;
+  if (parts.length === 2) {
+    const first = `${y}-${parts[0].padStart(2, '0')}-01`;
+    return isDay(first) ? endOfMonth(first) : null;
+  }
+  const day = `${y}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+  return isDay(day) ? day : null;
+}

@@ -1,5 +1,5 @@
 import type { Db } from '@/db/types';
-import { toDay, type DayRange } from '@/lib/dates';
+import { isDay, toDay, type Day, type DayRange } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { costTotal, formatQty, QTY } from '@/lib/numbers';
 import { blankToNull } from '@/lib/text';
@@ -17,7 +17,11 @@ export interface StockMovement {
   quantity: number;
   unit_cost_x100: number;
   cost_total: number;
+  /** Bütün şubelerin toplamı */
   stock_after: number;
+  branch_id: number;
+  branch_name: string;
+  branch_stock_after: number;
   reference_type: string | null;
   reference_id: number | null;
   description: string | null;
@@ -25,12 +29,28 @@ export interface StockMovement {
   created_at: number;
 }
 
+/** Bir partinin hareketteki payı */
+export interface BatchPiece {
+  quantity: number;
+  unitCostX100: number;
+  batchNumber: string | null;
+  expiryDate: Day | null;
+  /** FIFO sırasının korunduğu ilk parti */
+  originId: number | null;
+}
+
 interface MovementInput {
   productId: number;
   type: MovementType;
   quantity: number;
+  /** Verilmezse etkin şube */
+  branchId?: number;
   /** Girişlerde partinin birim maliyeti; verilmezse ürünün güncel maliyeti. */
   unitCostX100?: number;
+  /** Girişte açılacak partiler (transfer, iade, SKT'li alış). Miktarları toplamı `quantity` olmalıdır. */
+  pieces?: BatchPiece[];
+  /** Çıkışta yalnızca bu parti tüketilir (SKT'si geçmiş partiyi fireye ayırma). */
+  batchId?: number;
   referenceType?: string;
   referenceId?: number;
   description?: string | null;
@@ -51,13 +71,26 @@ export function assertQuantity(quantity: number, unit: string, name: string): vo
   if (!Number.isSafeInteger(quantity) || quantity <= 0) throw new AppError(`${name}: miktar sıfırdan büyük olmalıdır.`);
   if (!isFractional(unit) && quantity % QTY !== 0) throw new AppError(`${name}: ${unit} birimi için tam sayı girin.`);
 }
-
-/** Parti tüketim sırası: geri gelen mal, kalanlardan önce alınmış olduğu için sıranın başına döner. */
-export const BATCH_ORDER = "(m.movement_type IN ('sale_cancel','return_in')) DESC, b.id";
+export function assertExpiry(expiry: Day | null | undefined): void {
+  if (expiry && !isDay(expiry)) throw new AppError('Son kullanma tarihi geçersiz.');
+}
 
 /**
- * Stoku değiştiren TEK yer. Hareket kaydı, ürünün stok miktarı, ortalama
- * maliyeti ve FIFO partileri birlikte güncellenir; mutlaka `db.tx` içinde çağrılmalıdır.
+ * Parti tüketim sırası: önce son kullanma tarihi yakın olan (FEFO), tarihsizlerde ilk giren.
+ * İade gelen mal, kalanlardan önce alınmış olduğu için sıranın başına döner.
+ */
+export const BATCH_ORDER =
+  "b.expiry_date IS NULL, b.expiry_date, (m.movement_type IN ('sale_cancel','return_in')) DESC, COALESCE(b.origin_id, b.id), b.id";
+
+export async function getBranchStock(db: Db, productId: number, branchId: number): Promise<number> {
+  const row = await db.get<{ quantity: number }>('SELECT quantity FROM product_stock WHERE product_id = ? AND branch_id = ?', [productId, branchId]);
+  return row?.quantity ?? 0;
+}
+
+/**
+ * Stoku değiştiren TEK yer. Hareket kaydı, toplam ve şube stoku, ortalama maliyet
+ * ve partiler birlikte güncellenir; mutlaka `db.tx` içinde çağrılmalıdır.
+ * Maliyet işletme genelinde tektir; miktar ve partiler şubeye aittir.
  */
 export async function applyMovement(tx: Db, input: MovementInput) {
   const { productId, quantity } = input;
@@ -69,33 +102,48 @@ export async function applyMovement(tx: Db, input: MovementInput) {
   if (!product) throw new AppError('Ürün bulunamadı.', 'not_found');
   assertQuantity(Math.abs(quantity), product.unit, product.name);
 
+  const settings = await getSettings(tx);
+  const branchId = input.branchId ?? settings.activeBranchId;
+  const branch = await tx.get<{ name: string }>('SELECT name FROM branches WHERE id = ?', [branchId]);
+  if (!branch) throw new AppError('Şube bulunamadı.', 'not_found');
+
   const stock = product.stock_quantity;
   const newStock = stock + quantity;
+  const branchStock = await getBranchStock(tx, productId, branchId);
+  const newBranchStock = branchStock + quantity;
   const fallbackCost = product.avg_cost_x100 || product.purchase_price * 100;
-  const settings = await getSettings(tx);
   let average = product.avg_cost_x100;
   let unitCost: number;
   let total: number;
+  /** Çıkışta tüketilen, girişte açılan parti payları */
+  let pieces: BatchPiece[] = [];
+  const consumed: { batchId: number; quantity: number }[] = [];
 
   if (quantity > 0) {
     unitCost = input.unitCostX100 ?? fallbackCost;
     total = costTotal(quantity, unitCost);
+    pieces = input.pieces ?? [{ quantity, unitCostX100: unitCost, batchNumber: null, expiryDate: null, originId: null }];
+    if (pieces.reduce((sum, p) => sum + p.quantity, 0) !== quantity || pieces.some((p) => p.quantity <= 0)) {
+      throw new AppError(`${product.name}: parti miktarlarının toplamı girilen miktara eşit olmalıdır.`);
+    }
+    pieces.forEach((p) => assertExpiry(p.expiryDate));
     average = stock <= 0 ? unitCost : Math.round((stock * average + quantity * unitCost) / newStock);
   } else {
     const out = -quantity;
-    if (newStock < 0 && !settings.allowNegativeStock) {
+    if (newBranchStock < 0 && !settings.allowNegativeStock) {
+      const where = (await tx.get<{ n: number }>('SELECT COUNT(*) AS n FROM branches WHERE is_active = 1'))!.n > 1 ? `${branch.name} şubesinde ` : '';
       throw new AppError(
-        `${product.name}: yetersiz stok (mevcut ${formatQty(stock, product.unit)}, istenen ${formatQty(out, product.unit)}).`,
+        `${product.name}: ${where}yetersiz stok (mevcut ${formatQty(branchStock, product.unit)}, istenen ${formatQty(out, product.unit)}).`,
         'insufficient_stock',
-        { productId, stock, requested: out },
+        { productId, stock: branchStock, requested: out },
       );
     }
-    const batches = await tx.all<{ id: number; remaining: number; unit_cost_x100: number }>(
-      `SELECT b.id, b.remaining, b.unit_cost_x100 FROM product_batches b
+    const batches = await tx.all<{ id: number; remaining: number; unit_cost_x100: number; batch_number: string | null; expiry_date: Day | null; origin_id: number | null }>(
+      `SELECT b.* FROM product_batches b
          LEFT JOIN stock_movements m ON m.id = b.movement_id
-        WHERE b.product_id = ? AND b.remaining > 0
+        WHERE b.product_id = ? AND b.branch_id = ? AND b.remaining > 0 AND (? IS NULL OR b.id = ?)
         ORDER BY (m.reference_type = 'purchase' AND m.reference_id = ?) DESC, ${BATCH_ORDER}`,
-      [productId, input.preferPurchaseId ?? -1],
+      [productId, branchId, input.batchId ?? null, input.batchId ?? null, input.preferPurchaseId ?? -1],
     );
     let left = out;
     let weighted = 0;
@@ -103,10 +151,16 @@ export async function applyMovement(tx: Db, input: MovementInput) {
       if (left === 0) break;
       const take = Math.min(left, batch.remaining);
       await tx.run('UPDATE product_batches SET remaining = remaining - ? WHERE id = ?', [take, batch.id]);
+      consumed.push({ batchId: batch.id, quantity: take });
+      pieces.push({ quantity: take, unitCostX100: batch.unit_cost_x100, batchNumber: batch.batch_number, expiryDate: batch.expiry_date, originId: batch.origin_id ?? batch.id });
       weighted += take * batch.unit_cost_x100;
       left -= take;
     }
-    weighted += left * fallbackCost;
+    if (left > 0) {
+      if (input.batchId !== undefined) throw new AppError(`${product.name}: bu partide yeterli miktar yok.`, 'insufficient_stock');
+      pieces.push({ quantity: left, unitCostX100: fallbackCost, batchNumber: null, expiryDate: null, originId: null });
+      weighted += left * fallbackCost;
+    }
 
     if (input.unitCostX100 !== undefined) {
       // Alış iptali: ortalamadan o alışın kendi maliyeti çıkarılır.
@@ -124,52 +178,104 @@ export async function applyMovement(tx: Db, input: MovementInput) {
   }
 
   const { lastId: movementId } = await tx.run(
-    `INSERT INTO stock_movements (product_id, movement_type, quantity, unit_cost_x100, cost_total, stock_after,
-       reference_type, reference_id, description, day, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-    [productId, input.type, quantity, unitCost, total, newStock, input.referenceType ?? null, input.referenceId ?? null,
+    `INSERT INTO stock_movements (product_id, branch_id, movement_type, quantity, unit_cost_x100, cost_total, stock_after, branch_stock_after,
+       reference_type, reference_id, description, day, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [productId, branchId, input.type, quantity, unitCost, total, newStock, newBranchStock, input.referenceType ?? null, input.referenceId ?? null,
       blankToNull(input.description), toDay(now), now],
   );
   await tx.run('UPDATE products SET stock_quantity = ?, avg_cost_x100 = ? WHERE id = ?', [newStock, average, productId]);
+  await tx.run(
+    'INSERT INTO product_stock (product_id, branch_id, quantity) VALUES (?,?,?) ON CONFLICT(product_id, branch_id) DO UPDATE SET quantity = excluded.quantity',
+    [productId, branchId, newBranchStock],
+  );
+  for (const c of consumed) {
+    await tx.run('INSERT INTO movement_batches (movement_id, batch_id, quantity) VALUES (?,?,?)', [movementId, c.batchId, c.quantity]);
+  }
   if (quantity > 0) {
-    // Eksi stok varsa gelen malın o kadarı zaten satılmıştır; partide yalnızca kalan tutulur.
-    const remaining = Math.max(0, Math.min(quantity, newStock));
-    await tx.run(
-      'INSERT INTO product_batches (product_id, movement_id, quantity, remaining, unit_cost_x100, created_at) VALUES (?,?,?,?,?,?)',
-      [productId, movementId, quantity, remaining, unitCost, now],
-    );
+    // Şubede eksi stok varsa gelen malın o kadarı zaten satılmıştır; partide yalnızca kalan tutulur.
+    let absorbed = Math.min(quantity, Math.max(0, -branchStock));
+    for (const p of pieces) {
+      const used = Math.min(absorbed, p.quantity);
+      absorbed -= used;
+      await tx.run(
+        `INSERT INTO product_batches (product_id, branch_id, movement_id, quantity, remaining, unit_cost_x100, batch_number, expiry_date, origin_id, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        [productId, branchId, movementId, p.quantity, p.quantity - used, p.unitCostX100, blankToNull(p.batchNumber), p.expiryDate, p.originId, now],
+      );
+    }
   }
   if (settings.costMethod === 'fifo' && newStock > 0) {
     // FIFO'da çıkış en eski partiden olur; stok değeri kalan partilerin kendi maliyetidir.
     await tx.run(
-      `UPDATE products SET avg_cost_x100 = (SELECT CAST(ROUND(SUM(1.0 * remaining * unit_cost_x100) / SUM(remaining)) AS INTEGER)
-         FROM product_batches WHERE product_id = products.id AND remaining > 0) WHERE id = ?`, [productId]);
+      `UPDATE products SET avg_cost_x100 = COALESCE((SELECT CAST(ROUND(SUM(1.0 * remaining * unit_cost_x100) / SUM(remaining)) AS INTEGER)
+         FROM product_batches WHERE product_id = products.id AND remaining > 0), avg_cost_x100) WHERE id = ?`, [productId]);
   }
-  return { movementId, unitCostX100: unitCost, costTotal: total, stockAfter: newStock };
+  return { movementId, unitCostX100: unitCost, costTotal: total, stockAfter: newStock, pieces };
 }
 
-export type AdjustType = 'manual_in' | 'manual_out' | 'waste' | 'transfer_in' | 'transfer_out';
+/** Satışta çıkan partilerin SKT/lot bilgisi; `skip` kadarı önceki iadelerde geri gelmiştir. */
+export async function soldPieces(tx: Db, saleId: number, productId: number, skip: number, quantity: number, unitCostX100: number): Promise<BatchPiece[]> {
+  const rows = await tx.all<{ quantity: number; batch_number: string | null; expiry_date: Day | null; origin: number }>(
+    `SELECT mb.quantity, b.batch_number, b.expiry_date, COALESCE(b.origin_id, b.id) AS origin
+       FROM stock_movements m JOIN movement_batches mb ON mb.movement_id = m.id JOIN product_batches b ON b.id = mb.batch_id
+      WHERE m.reference_type = 'sale' AND m.reference_id = ? AND m.product_id = ?
+      ORDER BY m.id, b.expiry_date IS NULL, b.expiry_date, origin, b.id`, [saleId, productId]);
+  const pieces: BatchPiece[] = [];
+  let left = quantity;
+  for (const row of rows) {
+    const skipped = Math.min(skip, row.quantity);
+    skip -= skipped;
+    const take = Math.min(left, row.quantity - skipped);
+    if (take <= 0) continue;
+    pieces.push({ quantity: take, unitCostX100, batchNumber: row.batch_number, expiryDate: row.expiry_date, originId: row.origin });
+    left -= take;
+  }
+  if (left > 0) pieces.push({ quantity: left, unitCostX100, batchNumber: null, expiryDate: null, originId: null });
+  return pieces;
+}
 
-/** Manuel giriş/çıkış, fire ve transfer. `quantity` her zaman pozitiftir. */
+export const singlePiece = (quantity: number, unitCostX100: number, info: { expiryDate?: Day | null; batchNumber?: string | null } = {}): BatchPiece => ({
+  quantity, unitCostX100, expiryDate: info.expiryDate || null, batchNumber: blankToNull(info.batchNumber), originId: null,
+});
+async function currentCost(tx: Db, productId: number): Promise<number> {
+  const p = await tx.get<{ avg_cost_x100: number; purchase_price: number }>('SELECT avg_cost_x100, purchase_price FROM products WHERE id = ?', [productId]);
+  return p ? p.avg_cost_x100 || p.purchase_price * 100 : 0;
+}
+
+export type AdjustType = 'manual_in' | 'manual_out' | 'waste';
+
+/** Manuel giriş/çıkış ve fire. Şubeler arası aktarım için `transferStock` kullanılır. `quantity` her zaman pozitiftir. */
 export async function adjustStock(
   db: Db,
-  input: { productId: number; type: AdjustType; quantity: number; unitCost?: number; description?: string },
+  input: {
+    productId: number; type: AdjustType; quantity: number; branchId?: number; unitCost?: number; description?: string;
+    /** Girişte partinin SKT/lot bilgisi */
+    expiryDate?: Day | null; batchNumber?: string | null;
+    /** Çıkışta belirli bir parti */
+    batchId?: number;
+  },
 ): Promise<void> {
   if (!(input.quantity > 0)) throw new AppError('Miktar sıfırdan büyük olmalıdır.');
-  const incoming = input.type === 'manual_in' || input.type === 'transfer_in';
-  await db.tx((tx) =>
-    applyMovement(tx, {
+  const incoming = input.type === 'manual_in';
+  await db.tx(async (tx) => {
+    const cost = input.unitCost !== undefined ? input.unitCost * 100 : await currentCost(tx, input.productId);
+    await applyMovement(tx, {
       productId: input.productId,
+      branchId: input.branchId,
       type: input.type,
       quantity: incoming ? input.quantity : -input.quantity,
-      unitCostX100: incoming && input.unitCost !== undefined ? input.unitCost * 100 : undefined,
+      unitCostX100: incoming ? cost : undefined,
+      pieces: incoming ? [singlePiece(input.quantity, cost, input)] : undefined,
+      batchId: incoming ? undefined : input.batchId,
       referenceType: 'manual',
       description: input.description,
-    }),
-  );
+    });
+  });
 }
 
 export interface MovementFilter {
   productId?: number;
+  branchId?: number;
   types?: MovementType[];
   range?: DayRange;
   limit?: number;
@@ -182,6 +288,10 @@ export function listMovements(db: Db, filter: MovementFilter = {}): Promise<Stoc
     where.push('m.product_id = ?');
     params.push(filter.productId);
   }
+  if (filter.branchId) {
+    where.push('m.branch_id = ?');
+    params.push(filter.branchId);
+  }
   if (filter.types?.length) {
     where.push(`m.movement_type IN (${filter.types.map(() => '?').join(',')})`);
     params.push(...filter.types);
@@ -192,7 +302,7 @@ export function listMovements(db: Db, filter: MovementFilter = {}): Promise<Stoc
   }
   params.push(filter.limit ?? 100, filter.offset ?? 0);
   return db.all<StockMovement>(
-    `SELECT m.*, p.name AS product_name, p.unit FROM stock_movements m JOIN products p ON p.id = m.product_id
+    `SELECT m.*, p.name AS product_name, p.unit, br.name AS branch_name FROM stock_movements m JOIN products p ON p.id = m.product_id JOIN branches br ON br.id = m.branch_id
       WHERE ${where.join(' AND ')} ORDER BY m.id DESC LIMIT ? OFFSET ?`,
     params,
   );
@@ -200,33 +310,32 @@ export function listMovements(db: Db, filter: MovementFilter = {}): Promise<Stoc
 
 export interface CountLine {
   productId: number;
-  /** Kullanıcının ekranda gördüğü sistem stoku; bu arada değiştiyse sayım reddedilir. */
+  /** Kullanıcının ekranda gördüğü şube stoku; bu arada değiştiyse sayım reddedilir. */
   systemQuantity: number;
   countedQuantity: number;
 }
 /** Onaylanan sayım: her satır saklanır, farklar tek işlemde düzeltme hareketine dönüşür. */
-export async function saveStockCount(db: Db, input: { lines: CountLine[]; note?: string }): Promise<number> {
+export async function saveStockCount(db: Db, input: { lines: CountLine[]; note?: string; branchId?: number }): Promise<number> {
   if (!input.lines.length) throw new AppError('Sayıma en az bir ürün ekleyin.');
   if (new Set(input.lines.map((l) => l.productId)).size !== input.lines.length) {
     throw new AppError('Aynı ürün sayımda iki kez yer alamaz.');
   }
   return db.tx(async (tx) => {
     const now = Date.now();
-    const { lastId: countId } = await tx.run('INSERT INTO stock_counts (note, day, created_at) VALUES (?,?,?)', [
-      blankToNull(input.note), toDay(now), now,
+    const branchId = input.branchId ?? (await getSettings(tx)).activeBranchId;
+    const { lastId: countId } = await tx.run('INSERT INTO stock_counts (branch_id, note, day, created_at) VALUES (?,?,?,?)', [
+      branchId, blankToNull(input.note), toDay(now), now,
     ]);
     for (const line of input.lines) {
-      const product = await tx.get<{ name: string; unit: string; stock_quantity: number }>(
-        'SELECT name, unit, stock_quantity FROM products WHERE id = ?',
-        [line.productId],
-      );
+      const product = await tx.get<{ name: string; unit: string }>('SELECT name, unit FROM products WHERE id = ?', [line.productId]);
       if (!product) throw new AppError('Ürün bulunamadı.', 'not_found');
       if (line.countedQuantity !== 0) assertQuantity(line.countedQuantity, product.unit, product.name);
-      if (product.stock_quantity !== line.systemQuantity) {
+      const current = await getBranchStock(tx, line.productId, branchId);
+      if (current !== line.systemQuantity) {
         throw new AppError(
-          `${product.name}: sayım sırasında stok değişti (${formatQty(line.systemQuantity)} → ${formatQty(product.stock_quantity)}). Ürünü yeniden sayın.`,
+          `${product.name}: sayım sırasında stok değişti (${formatQty(line.systemQuantity)} → ${formatQty(current)}). Ürünü yeniden sayın.`,
           'stale_count',
-          { productId: line.productId, stock: product.stock_quantity },
+          { productId: line.productId, stock: current },
         );
       }
       const difference = line.countedQuantity - line.systemQuantity;
@@ -234,6 +343,7 @@ export async function saveStockCount(db: Db, input: { lines: CountLine[]; note?:
       if (difference !== 0) {
         ({ movementId } = await applyMovement(tx, {
           productId: line.productId,
+          branchId,
           type: difference > 0 ? 'count_surplus' : 'count_shortage',
           quantity: difference,
           referenceType: 'count',
@@ -253,16 +363,20 @@ export async function saveStockCount(db: Db, input: { lines: CountLine[]; note?:
 
 export interface StockCountSummary {
   id: number;
+  branch_id: number;
+  branch_name: string;
   note: string | null;
   day: string;
   created_at: number;
   item_count: number;
   difference_count: number;
 }
-export const listStockCounts = (db: Db): Promise<StockCountSummary[]> =>
+export const listStockCounts = (db: Db, branchId?: number): Promise<StockCountSummary[]> =>
   db.all(
-    `SELECT c.*, COUNT(i.id) AS item_count, COALESCE(SUM(i.counted_quantity <> i.system_quantity), 0) AS difference_count
-       FROM stock_counts c LEFT JOIN stock_count_items i ON i.count_id = c.id GROUP BY c.id ORDER BY c.id DESC`,
+    `SELECT c.*, br.name AS branch_name, COUNT(i.id) AS item_count, COALESCE(SUM(i.counted_quantity <> i.system_quantity), 0) AS difference_count
+       FROM stock_counts c JOIN branches br ON br.id = c.branch_id LEFT JOIN stock_count_items i ON i.count_id = c.id
+      WHERE ? IS NULL OR c.branch_id = ? GROUP BY c.id ORDER BY c.id DESC`,
+    [branchId ?? null, branchId ?? null],
   );
 export const getStockCountItems = (db: Db, countId: number) =>
   db.all<{ id: number; product_id: number; product_name: string; unit: string; system_quantity: number; counted_quantity: number }>(
@@ -271,13 +385,18 @@ export const getStockCountItems = (db: Db, countId: number) =>
     [countId],
   );
 
-/** Hareket toplamı, stok miktarı ve parti kalanlarının tutarlılığını denetler; sorunlu ürünleri döner. */
+/** Hareketler, toplam stok, şube stoku ve parti kalanlarının tutarlılığını denetler; sorunlu ürünleri döner. */
 export const verifyStockIntegrity = (db: Db) =>
   db.all<{ id: number; name: string; stock_quantity: number; movement_total: number; batch_total: number }>(
-    `SELECT * FROM (
-       SELECT p.id, p.name, p.stock_quantity,
-              COALESCE((SELECT SUM(quantity) FROM stock_movements WHERE product_id = p.id), 0) AS movement_total,
-              COALESCE((SELECT SUM(remaining) FROM product_batches WHERE product_id = p.id), 0) AS batch_total
-         FROM products p)
-      WHERE stock_quantity <> movement_total OR batch_total <> MAX(stock_quantity, 0)`,
+    `SELECT p.id, p.name, p.stock_quantity,
+            COALESCE((SELECT SUM(quantity) FROM stock_movements WHERE product_id = p.id), 0) AS movement_total,
+            COALESCE((SELECT SUM(remaining) FROM product_batches WHERE product_id = p.id), 0) AS batch_total
+       FROM products p
+      WHERE p.stock_quantity <> COALESCE((SELECT SUM(quantity) FROM stock_movements WHERE product_id = p.id), 0)
+         OR p.stock_quantity <> COALESCE((SELECT SUM(quantity) FROM product_stock WHERE product_id = p.id), 0)
+         OR EXISTS (SELECT 1 FROM branches br WHERE
+              COALESCE((SELECT quantity FROM product_stock s WHERE s.product_id = p.id AND s.branch_id = br.id), 0)
+                <> COALESCE((SELECT SUM(quantity) FROM stock_movements m WHERE m.product_id = p.id AND m.branch_id = br.id), 0)
+              OR MAX(0, COALESCE((SELECT quantity FROM product_stock s WHERE s.product_id = p.id AND s.branch_id = br.id), 0))
+                <> COALESCE((SELECT SUM(remaining) FROM product_batches b WHERE b.product_id = p.id AND b.branch_id = br.id), 0))`,
   );

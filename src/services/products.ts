@@ -1,10 +1,11 @@
 import type { Db, SqlValue } from '@/db/types';
 import { normalizeBarcode } from '@/lib/barcode';
+import type { Day } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { blankToNull, likePattern, searchKey } from '@/lib/text';
 
 import type { Unit } from './domain';
-import { applyMovement } from './stock';
+import { applyMovement, singlePiece } from './stock';
 
 export interface Product {
   id: number;
@@ -29,7 +30,13 @@ export interface Product {
   minimum_stock: number;
   maximum_stock: number | null;
   location: string | null;
+  /** Bütün şubelerin toplamı */
   stock_quantity: number;
+  /** Etkin şubenin (veya filtrede verilen şubenin) stoku */
+  branch_stock: number;
+  track_expiry: number;
+  /** null: ayarlardaki genel süre */
+  expiry_alert_days: number | null;
   avg_cost_x100: number;
   is_active: number;
   created_at: number;
@@ -53,13 +60,19 @@ export interface ProductInput {
   minimumStock: number;
   maximumStock?: number | null;
   location?: string | null;
-  /** Yalnızca yeni üründe kullanılır. */
+  trackExpiry?: boolean;
+  expiryAlertDays?: number | null;
+  /** Aşağıdakiler yalnızca yeni üründe kullanılır; stok etkin şubeye yazılır. */
   initialStock?: number;
+  initialExpiry?: Day | null;
+  initialBatchNumber?: string | null;
 }
 
 export const effectivePrice = (p: Pick<Product, 'sale_price' | 'discount_price'>): number => p.discount_price ?? p.sale_price;
 
-const SELECT = `SELECT p.*, b.barcode, c.name AS category_name, c.color AS category_color, c.icon AS category_icon, g.name AS group_name
+const ACTIVE_BRANCH = "COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'activeBranchId'), 1)";
+const select = (branchId?: number) => `SELECT p.*, b.barcode,
+  COALESCE((SELECT quantity FROM product_stock ps WHERE ps.product_id = p.id AND ps.branch_id = ${branchId === undefined ? ACTIVE_BRANCH : Math.trunc(branchId)}), 0) AS branch_stock, c.name AS category_name, c.color AS category_color, c.icon AS category_icon, g.name AS group_name
   FROM products p
   LEFT JOIN product_barcodes b ON b.product_id = p.id AND b.is_primary = 1
   LEFT JOIN categories c ON c.id = p.category_id
@@ -84,6 +97,8 @@ export interface ProductFilter {
   stock?: StockFilter;
   sort?: ProductSort;
   descending?: boolean;
+  /** `branch_stock` bu şube için hesaplanır; stok filtresi de bu şubeye bakar */
+  branchId?: number;
   /** Varsayılan: yalnızca aktif ürünler */
   archived?: boolean;
   limit?: number;
@@ -114,7 +129,13 @@ function buildWhere(filter: ProductFilter) {
     params.push(filter.groupId);
   }
   const stock = STOCK_SQL[filter.stock ?? 'all'];
-  if (stock) where.push(stock);
+  if (stock) {
+    // Minimum seviye işletme toplamı için tanımlıdır; şubede yalnızca var/yok bilgisi süzülür.
+    const byBranch = filter.branchId !== undefined && filter.stock !== 'critical';
+    where.push(byBranch
+      ? stock.replace('p.stock_quantity', `COALESCE((SELECT quantity FROM product_stock ps WHERE ps.product_id = p.id AND ps.branch_id = ${Math.trunc(filter.branchId!)}), 0)`)
+      : stock);
+  }
   return { sql: where.join(' AND '), params };
 }
 
@@ -123,7 +144,7 @@ export function listProducts(db: Db, filter: ProductFilter = {}): Promise<Produc
   const direction = filter.descending ? 'DESC' : 'ASC';
   const parts = PRODUCT_SORTS[filter.sort ?? 'name'].sql.split(/, (?![^(]*\))/);
   const order = parts.map((part) => (part.includes('IS NULL') ? part : `${part} ${direction}`)).join(', ');
-  return db.all<Product>(`${SELECT} WHERE ${sql} ORDER BY ${order}, p.id LIMIT ? OFFSET ?`, [
+  return db.all<Product>(`${select(filter.branchId)} WHERE ${sql} ORDER BY ${order}, p.id LIMIT ? OFFSET ?`, [
     ...params, filter.limit ?? 100, filter.offset ?? 0,
   ]);
 }
@@ -131,11 +152,11 @@ export async function countProducts(db: Db, filter: ProductFilter = {}): Promise
   const { sql, params } = buildWhere(filter);
   return (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM products p WHERE ${sql}`, params))!.n;
 }
-export const getProduct = (db: Db, id: number) => db.get<Product>(`${SELECT} WHERE p.id = ?`, [id]);
+export const getProduct = (db: Db, id: number) => db.get<Product>(`${select()} WHERE p.id = ?`, [id]);
 
 /** Birincil veya alternatif barkod. Pasif ürünler de döner (is_active = 0). */
 export const findByBarcode = (db: Db, barcode: string) =>
-  db.get<Product>(`${SELECT} WHERE p.id = (SELECT product_id FROM product_barcodes WHERE barcode = ?)`, [normalizeBarcode(barcode)]);
+  db.get<Product>(`${select()} WHERE p.id = (SELECT product_id FROM product_barcodes WHERE barcode = ?)`, [normalizeBarcode(barcode)]);
 
 export async function getBarcodes(db: Db, productId: number): Promise<string[]> {
   const rows = await db.all<{ barcode: string }>(
@@ -176,7 +197,7 @@ export async function recordPrice(
 
 async function validate(tx: Db, input: ProductInput): Promise<void> {
   if (!input.name.trim()) throw new AppError('Ürün adı boş bırakılamaz.');
-  const amounts = [input.purchasePrice, input.salePrice, input.discountPrice ?? 0, input.vatRate, input.minimumStock, input.maximumStock ?? 0, input.initialStock ?? 0];
+  const amounts = [input.purchasePrice, input.salePrice, input.discountPrice ?? 0, input.vatRate, input.minimumStock, input.maximumStock ?? 0, input.initialStock ?? 0, input.expiryAlertDays ?? 0];
   if (amounts.some((n) => !Number.isSafeInteger(n) || n < 0)) throw new AppError('Fiyat ve miktarlar geçerli, negatif olmayan sayılar olmalıdır.');
   if (input.discountPrice != null && input.discountPrice >= input.salePrice) throw new AppError('İndirimli fiyat satış fiyatından düşük olmalıdır.');
   if (input.maximumStock != null && input.maximumStock < input.minimumStock) throw new AppError('Maksimum stok, minimum stoktan küçük olamaz.');
@@ -202,6 +223,8 @@ const columns = (input: ProductInput): Record<string, SqlValue> => ({
   minimum_stock: input.minimumStock,
   maximum_stock: input.maximumStock ?? null,
   location: blankToNull(input.location),
+  track_expiry: input.trackExpiry ? 1 : 0,
+  expiry_alert_days: input.expiryAlertDays ?? null,
   updated_at: Date.now(),
 });
 
@@ -219,6 +242,7 @@ export function createProduct(db: Db, input: ProductInput): Promise<number> {
     if (input.initialStock) {
       await applyMovement(tx, {
         productId: id, type: 'manual_in', quantity: input.initialStock, unitCostX100: input.purchasePrice * 100,
+        pieces: [singlePiece(input.initialStock, input.purchasePrice * 100, { expiryDate: input.initialExpiry, batchNumber: input.initialBatchNumber })],
         referenceType: 'opening', description: 'Başlangıç stoku',
       });
     }

@@ -333,18 +333,173 @@ CREATE VIEW payment_facts AS
     FROM sale_returns r WHERE r.total_amount > 0;
 `;
 
-const MIGRATIONS = [V1];
+
+/*
+ * Faz 5: şubeler, parti/SKT izlenebilirliği, bildirim kaydı.
+ * Şubeler silinmez, pasife alınır; bu yüzden ALTER ile eklenen branch_id alanlarında yabancı anahtar yoktur
+ * (SQLite, sıfırdan farklı varsayılanla REFERENCES eklemeye izin vermez).
+ */
+const V2 = `
+CREATE TABLE branches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'branch' CHECK (kind IN ('branch','warehouse')),
+  address TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+INSERT INTO branches (id, name, created_at) VALUES (1, 'Merkez', CAST(strftime('%s','now') AS INTEGER) * 1000);
+
+-- Şube stoku. products.stock_quantity bütün şubelerin toplamıdır.
+CREATE TABLE product_stock (
+  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  branch_id INTEGER NOT NULL REFERENCES branches(id),
+  quantity INTEGER NOT NULL,
+  PRIMARY KEY (product_id, branch_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_product_stock_branch ON product_stock(branch_id);
+INSERT INTO product_stock (product_id, branch_id, quantity) SELECT id, 1, stock_quantity FROM products;
+
+ALTER TABLE products ADD COLUMN track_expiry INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE products ADD COLUMN expiry_alert_days INTEGER;   -- NULL: ayarlardaki genel süre
+
+DROP TRIGGER stock_movements_no_update;
+ALTER TABLE stock_movements ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE stock_movements ADD COLUMN branch_stock_after INTEGER NOT NULL DEFAULT 0;
+UPDATE stock_movements SET branch_stock_after = stock_after;
+CREATE TRIGGER stock_movements_no_update BEFORE UPDATE ON stock_movements
+  BEGIN SELECT RAISE(ABORT, 'Stok hareketi değiştirilemez'); END;
+CREATE INDEX idx_movements_branch ON stock_movements(branch_id, day);
+
+ALTER TABLE product_batches ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE product_batches ADD COLUMN origin_id INTEGER;    -- transfer/bölme/iade: ilk partinin kimliği (FIFO sırası)
+CREATE INDEX idx_batches_expiry ON product_batches(expiry_date) WHERE remaining > 0 AND expiry_date IS NOT NULL;
+-- Hangi çıkış hangi partiden karşılandı (iade ve iptalde SKT/lot geri gelir)
+CREATE TABLE movement_batches (
+  movement_id INTEGER NOT NULL REFERENCES stock_movements(id),
+  batch_id INTEGER NOT NULL REFERENCES product_batches(id) ON DELETE CASCADE,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  PRIMARY KEY (movement_id, batch_id)
+) WITHOUT ROWID;
+
+CREATE TABLE stock_transfers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_branch_id INTEGER NOT NULL REFERENCES branches(id),
+  to_branch_id INTEGER NOT NULL REFERENCES branches(id),
+  note TEXT,
+  day TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  CHECK (from_branch_id <> to_branch_id)
+);
+CREATE TABLE stock_transfer_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  transfer_id INTEGER NOT NULL REFERENCES stock_transfers(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  cost_total INTEGER NOT NULL
+);
+CREATE INDEX idx_transfer_items_transfer ON stock_transfer_items(transfer_id);
+
+ALTER TABLE purchases ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE purchase_items ADD COLUMN batch_number TEXT;
+ALTER TABLE purchase_items ADD COLUMN expiry_date TEXT;
+ALTER TABLE sales ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE sale_returns ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE stock_counts ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX idx_sales_branch_day ON sales(branch_id, sale_day);
+
+ALTER TABLE day_closings RENAME TO day_closings_v1;
+CREATE TABLE day_closings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  branch_id INTEGER NOT NULL DEFAULT 0,    -- 0: bütün şubeler
+  revision INTEGER NOT NULL,
+  time_zone TEXT NOT NULL,
+  range_start INTEGER NOT NULL,
+  range_end INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  UNIQUE (day, branch_id, revision)
+);
+INSERT INTO day_closings (id, day, branch_id, revision, time_zone, range_start, range_end, payload, note, created_at)
+  SELECT id, day, 0, revision, time_zone, range_start, range_end, payload, note, created_at FROM day_closings_v1;
+DROP TABLE day_closings_v1;
+
+-- Mutabakat gün + şube bazındadır: her şubenin kendi POS cihazı/kasası vardır.
+ALTER TABLE pos_reports ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE pos_transactions ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE reconciliation_records ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE reconciliation_days RENAME TO reconciliation_days_v1;
+CREATE TABLE reconciliation_days (
+  day TEXT NOT NULL,
+  branch_id INTEGER NOT NULL DEFAULT 1,
+  difference_reason TEXT,
+  notes TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (day, branch_id)
+);
+INSERT INTO reconciliation_days (day, branch_id, difference_reason, notes, updated_at)
+  SELECT day, 1, difference_reason, notes, updated_at FROM reconciliation_days_v1;
+DROP TABLE reconciliation_days_v1;
+
+CREATE TABLE notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL UNIQUE,         -- aynı olay ikinci kez bildirilmez
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  route TEXT,
+  created_at INTEGER NOT NULL,
+  read_at INTEGER
+);
+
+DROP VIEW sale_facts;
+DROP VIEW payment_facts;
+CREATE VIEW sale_facts AS
+  SELECT 'sale' AS kind, s.sale_day AS day, s.sale_at AS at, s.id AS sale_id, s.id AS ref_id,
+         i.product_id, i.quantity, i.total_price AS revenue, i.discount_amount AS discount,
+         i.cost_total AS cost, i.vat_rate, s.branch_id
+    FROM sale_items i JOIN sales s ON s.id = i.sale_id
+  UNION ALL
+  SELECT 'cancel', s.cancelled_day, s.cancelled_at, s.id, s.id,
+         i.product_id, -i.quantity, -i.total_price, -i.discount_amount, -i.cost_total, i.vat_rate, s.branch_id
+    FROM sale_items i JOIN sales s ON s.id = i.sale_id
+   WHERE s.status = 'cancelled'
+  UNION ALL
+  SELECT 'return', r.return_day, r.created_at, r.sale_id, r.id,
+         i.product_id, -ri.quantity, -ri.amount, -ri.discount_amount,
+         CASE WHEN ri.restockable = 1 THEN -ri.cost_total ELSE 0 END, i.vat_rate, r.branch_id
+    FROM sale_return_items ri
+    JOIN sale_returns r ON r.id = ri.return_id
+    JOIN sale_items i ON i.id = ri.sale_item_id;
+
+CREATE VIEW payment_facts AS
+  SELECT 'sale' AS kind, s.sale_day AS day, s.sale_at AS at, s.id AS sale_id, s.id AS ref_id,
+         p.payment_method, p.amount, p.payment_reference, s.branch_id
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id
+  UNION ALL
+  SELECT 'cancel', s.cancelled_day, s.cancelled_at, s.id, s.id, p.payment_method, -p.amount, p.payment_reference, s.branch_id
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id
+   WHERE s.status = 'cancelled'
+  UNION ALL
+  SELECT 'return', r.return_day, r.created_at, r.sale_id, r.id, r.refund_method, -r.total_amount, NULL, r.branch_id
+    FROM sale_returns r WHERE r.total_amount > 0;
+`;
+
+const MIGRATIONS = [V1, V2];
 export const SCHEMA_VERSION = MIGRATIONS.length;
 /** Güncel şemadaki tablo ve görünümler. Bir sürüm tablo kaldırırsa burada ayıklanmalıdır. */
 export const SCHEMA_OBJECTS = [...MIGRATIONS.join('\n').matchAll(/CREATE (?:TABLE|VIEW) (\w+)/g)].map((m) => m[1]);
 
-export async function migrate(raw: RawDriver): Promise<void> {
+/** `target` yalnızca eski sürümden yükseltmeyi sınayan testlerde verilir. */
+export async function migrate(raw: RawDriver, target = SCHEMA_VERSION): Promise<void> {
   await raw.exec('PRAGMA foreign_keys = ON');
   const [{ user_version: current }] = await raw.all<{ user_version: number }>('PRAGMA user_version', []);
   if (current > SCHEMA_VERSION) {
     throw new Error('Veritabanı bu uygulamadan daha yeni bir sürüme ait. Lütfen uygulamayı güncelleyin.');
   }
-  for (let v = current; v < SCHEMA_VERSION; v++) {
+  for (let v = current; v < target; v++) {
     await raw.exec('BEGIN IMMEDIATE');
     try {
       await raw.exec(MIGRATIONS[v]);

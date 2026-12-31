@@ -53,7 +53,8 @@
           "cameraPermission": "Ürün fotoğrafı çekmek için kamera kullanılır.",
           "microphonePermission": false
         }
-      ]
+      ],
+      "expo-background-task"
     ],
     "experiments": {
       "typedRoutes": true,

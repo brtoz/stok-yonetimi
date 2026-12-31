@@ -150,7 +150,7 @@ describe('POS', () => {
     const id = await addProduct(db, { initialStock: 1000 });
     await createSale(db, { items: [{ productId: id, quantity: 1000, unitPrice: amount }], payments: [{ method, amount }] });
   };
-  const differences = async () => [(await buildDayEnd(db, DAY)).posDifference, (await getDayDetail(db, DAY))!.difference, (await getPosDays(db, today))[0].difference];
+  const differences = async () => [(await buildDayEnd(db, DAY)).posDifference, (await getDayDetail(db, DAY, 1))!.difference, (await getPosDays(db, today))[0].difference];
   it('kasa ve kart raporu birlikteyken kart bir kez sayılır', async () => {
     await pay('cash', 4000);
     await pay('credit_card', 6000);
@@ -163,10 +163,10 @@ describe('POS', () => {
     await pay('cash', 4000);
     await pay('credit_card', 6000);
     await saveManualReport(db, { day: DAY, type: 'pos', total: 6000 });
-    const { id } = (await getDayDetail(db, DAY))!.reports[0];
+    const { id } = (await getDayDetail(db, DAY, 1))!.reports[0];
     await saveManualReport(db, { day: DAY, type: 'register', total: 4000, cash: 4000, card: 0 });
     expect(await differences()).toEqual([0, 0, 0]);
-    expect((await getDayDetail(db, DAY))!.reports[0].id).toBe(id);
+    expect((await getDayDetail(db, DAY, 1))!.reports[0].id).toBe(id);
   });
   it('dağılımı bilinmeyen kasa toplamında yöntem farkı uydurulmaz', async () => {
     await pay('cash', 4000);
