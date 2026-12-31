@@ -10,7 +10,7 @@ export interface ReportTable extends DocTable { view: RowView[]; emptyText?: str
 /** İkonlu olanlar kart, diğerleri satır olarak gösterilir. */
 export interface ReportStat extends Stat { icon?: IconName; tone?: Tone }
 export type ReportChart =
-  | { kind: 'trend'; title: string; type: 'bar' | 'line'; label: string; secondary?: string; points: ChartPoint[] }
+  | { kind: 'trend'; title: string; type: 'bar' | 'line'; label: string; secondary?: string; points: ChartPoint[]; /** Verilirse seri tutar değil, adettir */ format?: (value: number) => string; formatAxis?: (value: number) => string }
   | { kind: 'share'; title: string; format?: (value: number) => string; items: { key: string; label: string; value: number; color?: string; hint?: string }[] };
 
 export interface ReportResult {

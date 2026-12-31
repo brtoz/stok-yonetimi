@@ -200,6 +200,13 @@ export async function getStockReport(db: Db, branchId?: number): Promise<StockRe
     [branchId ?? null, branchId ?? null]))!;
 }
 
+/** Birime göre eldeki miktar. İşletme genelinde ürün toplamına bakılır; bir şubenin eksiği diğerinin fazlasından düşülür. */
+export const getStockByUnit = (db: Db, branchId?: number) =>
+  db.all<{ unit: string; quantity: number }>(
+    `SELECT p.unit, SUM(MAX(CASE WHEN ? IS NULL THEN p.stock_quantity ELSE COALESCE(s.quantity, 0) END, 0)) AS quantity
+       FROM products p LEFT JOIN product_stock s ON s.product_id = p.id AND s.branch_id = ? WHERE p.is_active = 1 GROUP BY p.unit`,
+    [branchId ?? null, branchId ?? null]);
+
 export interface StockSeriesPoint { key: Day; label: string; incoming: number; outgoing: number }
 /** Stok değişimi: dilim başına giren ve çıkan malın maliyet değeri (farklı birimler toplanabilsin diye tutar). */
 export async function getStockSeries(db: Db, range: Scope, bucket: Bucket): Promise<StockSeriesPoint[]> {
@@ -229,15 +236,14 @@ export interface Dashboard {
 export async function getDashboard(db: Db, branchId?: number): Promise<Dashboard> {
   const today = toDay();
   const stock = await getStockReport(db, branchId);
-  const total = await db.get<{ q: number }>(`SELECT COALESCE(SUM(MAX(s.quantity,0)),0) AS q FROM product_stock s JOIN products p ON p.id = s.product_id WHERE p.is_active = 1 AND ${inBranch('s.branch_id')}`,
-    [branchId ?? null, branchId ?? null]);
+  const total = await getStockByUnit(db, branchId);
   const pos = await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM reconciliation_records WHERE is_confirmed = 0 AND match_status <> 'matched' AND ${inBranch('branch_id')}`,
     [branchId ?? null, branchId ?? null]);
   return {
     productCount: stock.productCount,
     outCount: stock.outCount,
     criticalCount: stock.criticalCount,
-    stockQuantity: total!.q,
+    stockQuantity: total.reduce((t, r) => t + r.quantity, 0),
     today: await getSalesSummary(db, { from: today, to: today, branchId }),
     unresolvedPos: pos!.n,
   };

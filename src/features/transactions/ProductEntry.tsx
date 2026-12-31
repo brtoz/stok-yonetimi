@@ -17,10 +17,15 @@ const looksLikeBarcode = (text: string) => /^\d{6,}$/.test(normalizeBarcode(text
  * Satış ve alışta ortak ürün girişi: sürekli tarama, ad/barkod yazma, listeden seçme.
  * Kayıtsız barkodda ürün eklemeye götürür; dönüşte yeni ürün kendiliğinden eklenir.
  */
-export function ProductEntry({ onAdd, price, scanStatus, children }: {
-  onAdd: (product: Product) => void; price: 'sale' | 'purchase';
+export function ProductEntry({ onAdd, price, scanStatus, branchId, canCreate = true, children }: {
+  /** Eklenemiyorsa nedeni döner; tarama ekranında veya bildirimde gösterilir. */
+  onAdd: (product: Product) => string | void; price: 'sale' | 'purchase';
   /** Tarama sırasında son eklenen ürün ve toplam */
   scanStatus?: string;
+  /** Stoku gösterilecek şube; verilmezse etkin şube */
+  branchId?: number;
+  /** false: kayıtsız barkodda ürün ekleme önerilmez (transfer) */
+  canCreate?: boolean;
   /** Arama boşken görünen içerik */
   children?: ReactNode;
 }) {
@@ -30,9 +35,15 @@ export function ProductEntry({ onAdd, price, scanStatus, children }: {
   const [scanNote, setScanNote] = useState<string | null>(null);
   const [awaiting, setAwaiting] = useState<{ barcode?: string; afterId: number; away?: boolean } | null>(null);
   const query = useDebounced(search.trim());
-  const results = useQuery((db) => (query ? listProducts(db, { search: query, limit: SHOWN + 1 }) : Promise.resolve([])), [query]);
+  const results = useQuery((db) => (query ? listProducts(db, { search: query, limit: SHOWN + 1, branchId }) : Promise.resolve([])), [query, branchId]);
 
-  const add = (product: Product) => { onAdd(product); setSearch(''); setUnknown(null); setScanNote(null); };
+  const add = (product: Product, fromScanner = false) => {
+    const refused = onAdd(product);
+    if (refused) return fromScanner ? setScanNote(refused) : toast(refused, 'danger');
+    setSearch('');
+    setUnknown(null);
+    setScanNote(null);
+  };
 
   // Ürün ekleme ekranına gidilince `away` olur; dönüşte yalnızca bir kez aranır.
   useFocusEffect(useCallback(() => {
@@ -40,7 +51,7 @@ export function ProductEntry({ onAdd, price, scanStatus, children }: {
     if (!awaiting.away) return () => setAwaiting((a) => (a === awaiting ? { ...a, away: true } : a));
     const find = async () => {
       const db = getDb();
-      const product = (awaiting.barcode ? await findByBarcode(db, awaiting.barcode) : null) ?? (await findCreatedAfter(db, awaiting.afterId));
+      const product = (awaiting.barcode ? await findByBarcode(db, awaiting.barcode, branchId) : null) ?? (await findCreatedAfter(db, awaiting.afterId, branchId));
       setAwaiting(null);
       if (!product?.is_active) return;
       setUnknown(null);
@@ -54,10 +65,14 @@ export function ProductEntry({ onAdd, price, scanStatus, children }: {
 
   const lookup = async (code: string, fromScanner: boolean) => {
     try {
-      const product = await findByBarcode(getDb(), code);
-      if (product?.is_active) return add(product);
+      const product = await findByBarcode(getDb(), code, branchId);
+      if (product?.is_active) return add(product, fromScanner);
       if (product) {
         const text = `${product.name} pasif durumda, eklenemez.`;
+        return fromScanner ? setScanNote(text) : toast(text, 'danger');
+      }
+      if (!canCreate) {
+        const text = `${normalizeBarcode(code)} barkodu kayıtlı değil.`;
         return fromScanner ? setScanNote(text) : toast(text, 'danger');
       }
       setScanning(false);
@@ -75,7 +90,7 @@ export function ProductEntry({ onAdd, price, scanStatus, children }: {
     if (!text) return;
     if (looksLikeBarcode(text)) return lookup(text, false);
     try {
-      const found = await listProducts(getDb(), { search: text, limit: 2 });
+      const found = await listProducts(getDb(), { search: text, limit: 2, branchId });
       if (found.length === 1) add(found[0]);
       else Keyboard.dismiss();
     } catch (error) { toastError(error); }
@@ -111,7 +126,7 @@ export function ProductEntry({ onAdd, price, scanStatus, children }: {
             ) : results.loading || query !== search.trim() ? <Loading /> : (
               <View style={styles.empty}>
                 <Txt variant="strong">Ürün bulunamadı</Txt>
-                <Button kind="secondary" icon="add" title="Yeni ürün ekle" onPress={() => void create(looksLikeBarcode(search) ? normalizeBarcode(search) : undefined)} />
+                {canCreate ? <Button kind="secondary" icon="add" title="Yeni ürün ekle" onPress={() => void create(looksLikeBarcode(search) ? normalizeBarcode(search) : undefined)} /> : null}
               </View>
             )}
         </Card>

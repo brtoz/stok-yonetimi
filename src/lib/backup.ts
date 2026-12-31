@@ -6,7 +6,7 @@ import { Platform } from 'react-native';
 
 import { expoDriver, notifyChange, withSqlite } from '@/db/client';
 
-import { isImageName, toMemoryImage, validateBackup } from './backupCheck';
+import { DEVICE_SETTINGS_SQL, isImageName, keepDeviceSettings, toMemoryImage, validateBackup } from './backupCheck';
 import { formatTime, toDay } from './dates';
 import { AppError } from './errors';
 import { imageDirectory } from './images';
@@ -20,15 +20,14 @@ const web = Platform.OS === 'web';
 const imageNames = (rows: { image_path: string }[]) => rows.map((r) => r.image_path).filter(isImageName);
 const IMAGE_SQL = 'SELECT DISTINCT image_path FROM products WHERE image_path IS NOT NULL';
 
-/** Veritabanını ve ürün görsellerini tek zip dosyasında toplayıp paylaşım panelini açar. */
-export async function shareBackup(): Promise<void> {
+/** Veritabanının tutarlı bir kopyasını alır; `fill` onu ve ürün görsellerini zip olarak parça parça yazar. */
+async function snapshot() {
   const { bytes, images } = await withSqlite(async (sqlite) => ({
     // serialize, WAL dosyasındaki henüz aktarılmamış sayfaları da içerir.
     bytes: await sqlite.serializeAsync(),
     images: imageNames(await sqlite.getAllAsync<{ image_path: string }>(IMAGE_SQL)),
   }));
   const now = Date.now();
-  const name = `stok-yedek-${toDay(now)}-${formatTime(now).replace(':', '')}.zip`;
   const fill = async (write: (chunk: Uint8Array) => Promise<void>) => {
     const zip = zipWriter(write);
     await zip.add(INFO_ENTRY, new TextEncoder().encode(JSON.stringify({ app: 'stok-yonetimi', createdAt: now })));
@@ -39,20 +38,16 @@ export async function shareBackup(): Promise<void> {
     }
     await zip.finish();
   };
+  return { name: `stok-yedek-${toDay(now)}-${formatTime(now).replace(':', '')}.zip`, fill };
+}
 
-  if (web) {
-    const chunks: BlobPart[] = [];
-    await fill(async (chunk) => void chunks.push(chunk.slice()));
-    const url = URL.createObjectURL(new Blob(chunks, { type: 'application/zip' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    return;
-  }
-  // Alıcı uygulama dosyayı sonradan okuyabildiği için bir önceki yedek ancak şimdi silinir.
-  const directory = new Directory(Paths.cache, 'yedek');
+/**
+ * Yedeği önbellekte `folder` klasörüne yazar (yalnızca telefonda). Klasörün önceki içeriği silinir;
+ * paylaşılan ve Drive'a yüklenen dosyalar birbirini silmesin diye her kullanım kendi klasörünü verir.
+ */
+export async function createBackupFile(folder: string): Promise<File> {
+  const { name, fill } = await snapshot();
+  const directory = new Directory(Paths.cache, folder);
   if (directory.exists) directory.delete();
   directory.create({ intermediates: true });
   const file = new File(directory, name);
@@ -63,7 +58,26 @@ export async function shareBackup(): Promise<void> {
   } finally {
     handle.close();
   }
+  return file;
+}
+
+/** Yedek dosyasını oluşturup paylaşım panelini açar; web önizlemesinde indirir. */
+export async function shareBackup(): Promise<void> {
+  if (web) {
+    const { name, fill } = await snapshot();
+    const chunks: BlobPart[] = [];
+    await fill(async (chunk) => void chunks.push(chunk.slice()));
+    const url = URL.createObjectURL(new Blob(chunks, { type: 'application/zip' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    return;
+  }
   if (!(await Sharing.isAvailableAsync())) throw new AppError('Bu cihazda dosya paylaşımı kullanılamıyor.');
+  // Alıcı uygulama dosyayı sonradan okuyabildiği için bir önceki yedek ancak yenisi alınırken silinir.
+  const file = await createBackupFile('yedek');
   await Sharing.shareAsync(file.uri, { mimeType: 'application/zip', dialogTitle: 'Yedeği kaydet veya gönder' });
 }
 
@@ -120,6 +134,7 @@ export async function openBackup(asset: { uri: string; file?: Blob }): Promise<O
         await memory.runAsync("INSERT OR REPLACE INTO settings (key, value) VALUES ('restoreToken', ?)", [token]);
         oldImages = await withSqlite(async (live) => {
           const old = imageNames(await live.getAllAsync<{ image_path: string }>(IMAGE_SQL));
+          await keepDeviceSettings(expoDriver(memory), await live.getAllAsync<{ key: string; value: string }>(DEVICE_SETTINGS_SQL));
           // Hedefte tek yazma işlemi olarak çalışır: yarıda kalırsa SQLite eski içeriği korur.
           await backupDatabaseAsync({ sourceDatabase: memory, destDatabase: live });
           const row = await live.getFirstAsync<{ value: string }>("SELECT value FROM settings WHERE key = 'restoreToken'");

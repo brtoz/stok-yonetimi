@@ -12,16 +12,18 @@ import { createProduct, findByBarcode, updateProduct, type Product } from '@/ser
 import type { Settings } from '@/services/settings';
 import { colors, radius, spacing, TOUCH } from '@/theme';
 import {
-  Button, Card, Chip, ChipRow, confirm, Field, Icon, IconButton, InfoRow, MoneyField, ProductImage, QtyField, ScannerModal, Screen, Section,
-  SelectField, Sheet, toast, toastError, Txt, useAction, useQuery, type IconName,
+  Button, Card, Chip, ChipRow, confirm, ExpiryField, Field, Icon, IconButton, InfoRow, MoneyField, ProductImage, QtyField, ScannerModal, Screen, Section,
+  SelectField, Sheet, SwitchRow, toast, toastError, Txt, useAction, useBranches, useQuery, type IconName,
 } from '@/ui';
 
-import { costBasis, priceProfit, readForm, type FormErrors, type ProductForm as FormState } from './formModel';
+import { confirmMissingExpiry } from '@/features/batches/labels';
+
+import { asksInitialExpiry, costBasis, priceProfit, readForm, type FormErrors, type ProductForm as FormState } from './formModel';
 import { usePhotoDraft } from './usePhotoDraft';
 
 /** Uzun formda hatalı alan ekran dışında kalabildiği için uyarıda adıyla yazılır. */
 const FIELD_LABELS: Partial<Record<keyof FormState, string>> = {
-  name: 'ürün adı', purchase: 'alış fiyatı', sale: 'satış fiyatı', discount: 'indirimli fiyat', vat: 'KDV oranı', initial: 'başlangıç stoku', minimum: 'minimum stok', maximum: 'maksimum stok',
+  name: 'ürün adı', purchase: 'alış fiyatı', sale: 'satış fiyatı', discount: 'indirimli fiyat', vat: 'KDV oranı', initial: 'başlangıç stoku', minimum: 'minimum stok', maximum: 'maksimum stok', alertDays: 'uyarı süresi', initialExpiry: 'son kullanma tarihi',
 };
 const VAT_PRESETS = ['0', '1', '10', '20'];
 
@@ -41,13 +43,14 @@ export function ProductForm({ initial: loaded, restored, settings, product, unit
   const router = useRouter();
   // Veri arkada yenilense de karşılaştırma formun açıldığı andaki değerle yapılır.
   const [initial] = useState(loaded);
-  const [form, setForm] = useState<FormState>(() => (restored ? { ...restored, image: loaded.image } : loaded));
+  const [form, setForm] = useState<FormState>(() => (restored ? { ...loaded, ...restored, image: loaded.image } : loaded));
   const [submitted, setSubmitted] = useState(false);
   const [saved, setSaved] = useState(false);
   const [scanIndex, setScanIndex] = useState<number | null>(null);
   const [photoMenu, setPhotoMenu] = useState(false);
   const photo = usePhotoDraft(initial.image, restored ? restored.image : initial.image);
   const { busy, run } = useAction();
+  const branches = useBranches();
 
   const { data: categories } = useQuery((db) => listCategories(db));
   const { data: groups } = useQuery((db) => (form.categoryId === null ? Promise.resolve([]) : listCategories(db, form.categoryId)), [form.categoryId]);
@@ -97,6 +100,7 @@ export function ProductForm({ initial: loaded, restored, settings, product, unit
       toast(`Kontrol edin: ${invalid.map((key) => FIELD_LABELS[key]).join(', ')}.`, 'danger');
       return;
     }
+    if (asksInitialExpiry(form) && !input.initialExpiry && !(await confirmMissingExpiry([input.name.trim()]))) return;
     const result = await run(async (db) => {
       try {
         // Form açıkken silinen kategori
@@ -192,9 +196,22 @@ export function ProductForm({ initial: loaded, restored, settings, product, unit
           {product ? (
             <InfoRow label="Mevcut stok" value={formatQty(product.stock_quantity, product.unit)} />
           ) : (
-            <QtyField label="Başlangıç stoku" unit={form.unit} value={form.initial} onChangeText={(initialStock) => set({ initial: initialStock })} error={errors.initial} hint="Alış fiyatı üzerinden stoka girer." />
+            <QtyField label="Başlangıç stoku" unit={form.unit} value={form.initial} onChangeText={(initialStock) => set({ initial: initialStock })} error={errors.initial} hint={branches?.multi && branches.active ? `Alış fiyatı üzerinden ${branches.active.name} stokuna girer.` : 'Alış fiyatı üzerinden stoka girer.'} />
           )}
           <QtyField label="Minimum stok" unit={form.unit} value={form.minimum} onChangeText={(minimum) => set({ minimum })} error={errors.minimum} hint="Stok bu miktara inince kritik sayılır. Boşsa uyarı verilmez." />
+          <SwitchRow label="SKT takibi" description="Alış ve stok girişinde son kullanma tarihi sorulur, tarihi yaklaşınca uyarılır." value={form.trackExpiry} onChange={(trackExpiry) => set({ trackExpiry })} />
+          {form.trackExpiry ? (
+            <>
+              {!product && asksInitialExpiry(form) ? (
+                <View style={styles.pair}>
+                  <View style={styles.flex}><ExpiryField value={form.initialExpiry} onChangeText={(initialExpiry) => set({ initialExpiry })} error={errors.initialExpiry} /></View>
+                  <View style={styles.flex}><Field label="Parti no" value={form.initialBatch} onChangeText={(initialBatch) => set({ initialBatch })} autoCapitalize="characters" autoCorrect={false} maxLength={60} placeholder="İsteğe bağlı" /></View>
+                </View>
+              ) : null}
+              <Field label="Uyarı süresi" keyboardType="number-pad" value={form.alertDays} onChangeText={(alertDays) => set({ alertDays })} error={errors.alertDays} suffix="gün önce" placeholder={String(settings.expiryAlertDays)} selectTextOnFocus maxLength={3}
+                hint={`Boş bırakırsanız ayarlardaki genel süre (${settings.expiryAlertDays} gün) kullanılır.`} />
+            </>
+          ) : null}
         </Card>
       </Section>
 

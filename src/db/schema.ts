@@ -358,7 +358,9 @@ CREATE TABLE product_stock (
   PRIMARY KEY (product_id, branch_id)
 ) WITHOUT ROWID;
 CREATE INDEX idx_product_stock_branch ON product_stock(branch_id);
-INSERT INTO product_stock (product_id, branch_id, quantity) SELECT id, 1, stock_quantity FROM products;
+-- Hiç stok görmemiş ürüne satır açılmaz: sıfır satırı "bu şubede vardı, bitti" demektir.
+INSERT INTO product_stock (product_id, branch_id, quantity) SELECT id, 1, stock_quantity FROM products p
+  WHERE EXISTS (SELECT 1 FROM stock_movements m WHERE m.product_id = p.id);
 
 ALTER TABLE products ADD COLUMN track_expiry INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE products ADD COLUMN expiry_alert_days INTEGER;   -- NULL: ayarlardaki genel süre
@@ -451,7 +453,8 @@ CREATE TABLE notifications (
   body TEXT NOT NULL,
   route TEXT,
   created_at INTEGER NOT NULL,
-  read_at INTEGER
+  read_at INTEGER,
+  cleared_at INTEGER                       -- listeden kaldırıldı; satır, durum sürerken yeniden bildirilmesin diye kalır
 );
 
 DROP VIEW sale_facts;

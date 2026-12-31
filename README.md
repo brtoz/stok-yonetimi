@@ -10,9 +10,15 @@ Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakat�
 - **Stok:** giriş, çıkış, fire, sayım ve değiştirilemeyen hareket kaydı
 - **Raporlar:** gün sonu arşivi, satış, kâr, stok, alış ve iade; PDF, Excel ve CSV çıktısı
 - **POS mutabakatı:** Excel/CSV aktarımı, otomatik eşleştirme, fark analizi
-- **Yedekleme:** veritabanı ve görseller tek zip dosyasında
+- **Son kullanma tarihi ve parti:** aynı ürünün farklı tarihli partileri, yaklaşan ve geçmiş tarih listeleri, partiyi fireye ayırma
+- **Şube ve depo:** tek telefonda ayrı stoklar, transfer, şubeye göre rapor, gün sonu ve POS mutabakatı
+- **Bildirimler:** kritik ve biten stok, SKT, gün sonu, eşleşmemiş POS, fiyat değişikliği; türü ve saati ayarlanır
+- **Gelişmiş analizler:** ABC, sipariş önerisi, yavaş stok, devir hızı, yoğun saatler, dönem karşılaştırma, kayıplar, birlikte satılanlar
+- **Yedekleme:** veritabanı ve görseller tek zip dosyasında; elle paylaşma veya Google Drive'a günlük otomatik yedek
 
-Son kullanma tarihi takibi, bildirimler, çoklu şube ve bulut yedekleme henüz yoktur.
+Google Drive yedeği için bir kez Google Cloud kurulumu gerekir: [docs/GOOGLE_DRIVE.md](docs/GOOGLE_DRIVE.md). Kurulum yapılmadan uygulamanın geri kalanı çalışır.
+
+Şubeler aynı telefondadır; birden çok telefon arasında eşitleme yoktur. Yedekler uygulama tarafından şifrelenmez.
 
 ## Geliştirme
 

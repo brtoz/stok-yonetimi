@@ -1,7 +1,8 @@
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 
-import { coverage, dayEndReport, differenceText } from '@/features/reports/dayEnd';
+import { coverage, dayEndBranch, dayEndReport, differenceText } from '@/features/reports/dayEnd';
 import { ExportButton } from '@/features/reports/ExportButton';
+import { getBranchLabel } from '@/features/reports/queries';
 import { ReportList } from '@/features/reports/ReportList';
 import { formatDateTime, formatDay } from '@/lib/dates';
 import { getClosing } from '@/services/dayEnd';
@@ -14,7 +15,9 @@ export default function ClosingScreen() {
   const router = useRouter();
   const { data, error, refresh } = useQuery(async (db) => {
     const closing = await getClosing(db, Number(id) || 0);
-    return closing && { closing, result: dayEndReport(closing.data, { businessName: (await getSettings(db)).businessName, closing, createdAt: closing.created_at }) };
+    if (!closing) return null;
+    const branch = dayEndBranch(closing.data, (await getBranchLabel(db)) !== undefined);
+    return { closing, branch, result: dayEndReport(closing.data, { branch, businessName: (await getSettings(db)).businessName, closing, createdAt: closing.created_at }) };
   }, [id]);
   return (
     <Screen scroll={false}>
@@ -25,6 +28,7 @@ export default function ClosingScreen() {
             <>
               <Card style={{ gap: 0 }}>
                 <Txt variant="heading">{formatDay(data.closing.day)}</Txt>
+                {data.branch ? <InfoRow label="Şube" value={data.branch} /> : null}
                 <InfoRow label="Revizyon" value={String(data.closing.revision)} />
                 <InfoRow label="Arşivlenme" value={formatDateTime(data.closing.created_at)} />
                 <InfoRow label="Kapsanan aralık" value={coverage(data.closing.data)} />

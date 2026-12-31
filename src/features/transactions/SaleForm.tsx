@@ -1,13 +1,15 @@
 import { router, Stack, usePreventRemove } from 'expo-router';
 import { useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 
 import { formatMoney, formatQty, moneyToInput, parseQty, qtyToInput, QTY } from '@/lib/numbers';
+import { ActiveBranchBar } from '@/features/branches/ActiveBranchBar';
+import { getExpiredQuantities } from '@/services/batches';
 import { effectivePrice, type Product } from '@/services/products';
 import { createSale } from '@/services/sales';
 import { getSettings } from '@/services/settings';
 import { colors, spacing } from '@/theme';
-import { Button, Card, Chip, confirm, EmptyState, IconButton, InfoRow, MoneyField, ProductImage, Screen, Txt, useAction, useQuery } from '@/ui';
+import { Button, Card, Chip, confirm, EmptyState, IconButton, InfoRow, MoneyField, Notice, ProductImage, Screen, Txt, useAction, useBranches, useQuery } from '@/ui';
 
 import { readCart, type CartLine, type DiscountKind } from './cart';
 import { DiscountInput, Expander, QtyStepper, ResultView } from './parts';
@@ -19,7 +21,9 @@ const newLine = (p: Product): CartLine => ({
   productId: p.id, name: p.name, unit: p.unit, qty: '1', price: moneyToInput(effectivePrice(p)), discount: '', discountKind: 'amount',
 });
 
-export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart: () => void }) {
+export function SaleForm({ initial, initialBranchId, onRestart }: { initial?: Product; initialBranchId: number; onRestart: () => void }) {
+  // Satış, açıldığı şubeye yazılır; etkin şube arkada değişse de sepet şube değiştirmez.
+  const [branchId, setBranchId] = useState(initialBranchId);
   const [lines, setLines] = useState<CartLine[]>(() => (initial ? [newLine(initial)] : []));
   const [lastAdded, setLastAdded] = useState<number | null>(null);
   const [editing, setEditing] = useState<number | null>(null);
@@ -29,10 +33,14 @@ export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart:
   const [leaving, setLeaving] = useState(false);
   const [saved, setSaved] = useState<{ id: number; total: number; change: number } | null>(null);
   const { busy, run } = useAction();
+  const branches = useBranches();
+  const branchName = branches?.multi ? branches.branches.find((b) => b.id === branchId)?.name : undefined;
 
   const ids = lines.map((l) => l.productId);
   // Stok, sepetteyken değişebilir (ör. stok girişi yapıp dönmek); fiyat ise eklendiği andaki hâliyle kalır.
-  const live = useQuery(async (db) => ({ products: await getProducts(db, ids), allowNegative: (await getSettings(db)).allowNegativeStock }), [ids.join()]);
+  const live = useQuery(async (db) => ({
+    products: await getProducts(db, ids, branchId), expired: await getExpiredQuantities(db, ids, branchId), allowNegative: (await getSettings(db)).allowNegativeStock,
+  }), [ids.join(), branchId]);
   const frequent = useQuery((db) => listFrequentProducts(db));
 
   usePreventRemove(lines.length > 0 && !saved && !leaving, ({ repeat }) => {
@@ -54,15 +62,23 @@ export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart:
   const { totals } = cart;
   const shortage = (id: number, quantity: number): string | null => {
     const product = live.data?.products.find((p) => p.id === id);
-    if (!product || quantity <= product.stock_quantity) return null;
-    return product.stock_quantity > 0 ? `Stokta ${formatQty(product.stock_quantity, product.unit)} var` : 'Stokta yok';
+    if (!product || quantity <= product.branch_stock) return null;
+    const elsewhere = branchName && product.stock_quantity > product.branch_stock ? `, diğer şubelerde ${formatQty(product.stock_quantity - Math.max(0, product.branch_stock), product.unit)}` : '';
+    const where = branchName ? `${branchName} stokunda` : 'Stokta';
+    return `${where} ${product.branch_stock > 0 ? `${formatQty(product.branch_stock, product.unit)} var` : 'yok'}${elsewhere}`;
   };
+  // Mal başka şubede duruyorsa stok girişi onu iki kez saydırır; doğrusu transferdir.
+  const isElsewhere = (id: number) => {
+    const product = live.data?.products.find((p) => p.id === id);
+    return !!branchName && !!product && product.stock_quantity > Math.max(0, product.branch_stock);
+  };
+  const expiredOf = (id: number) => live.data?.expired.get(id) ?? 0;
   const short = cart.items.filter((i) => shortage(i.productId, i.quantity));
   const blocked = short.length > 0 && !live.data?.allowNegative;
   const ready = cart.valid && !blocked;
 
   const save = async ({ payments, note, change }: PaymentResult) => {
-    const id = await run((db) => createSale(db, { items: cart.items, discount: cart.discount, payments, note }));
+    const id = await run((db) => createSale(db, { branchId, items: cart.items, discount: cart.discount, payments, note }));
     if (id !== undefined) setSaved({ id, total: totals.total, change });
   };
   const quickPay = (method: 'cash' | 'credit_card') =>
@@ -72,7 +88,7 @@ export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart:
     return (
       <>
         <Stack.Screen options={{ title: 'Satış tamamlandı' }} />
-        <ResultView title="Satış kaydedildi" amount={saved.total} highlight={saved.change > 0 ? { label: 'Para üstü', value: formatMoney(saved.change) } : undefined} message="Stok güncellendi."
+        <ResultView title="Satış kaydedildi" amount={saved.total} highlight={saved.change > 0 ? { label: 'Para üstü', value: formatMoney(saved.change) } : undefined} message={branchName ? `${branchName} stoku güncellendi.` : 'Stok güncellendi.'}
           again={{ label: 'Yeni satış', onPress: onRestart }} view={{ label: 'Satışı görüntüle', onPress: () => router.replace(`/sale/${saved.id}`) }} />
       </>
     );
@@ -81,21 +97,25 @@ export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart:
     return (
       <>
         <Stack.Screen options={{ title: 'Ödeme' }} />
-        <PaymentStep total={totals.total} busy={busy} onSubmit={(result) => void save(result)} />
+        <PaymentStep total={totals.total} branchName={branchName} busy={busy} onSubmit={(result) => void save(result)} />
       </>
     );
   }
 
+  const confirmBranch = async (target: { name: string }) => lines.length === 0 || confirm({
+    title: `Satış şubesi ${target.name} olsun mu?`, message: `Sepetteki ${lines.length} ürün ${target.name} stokundan düşülür. Fiyatlar değişmez.`, confirmLabel: 'Şubeyi değiştir',
+  });
   const last = lines.find((l) => l.productId === lastAdded);
-  const warning = blocked ? 'Stoku yetersiz ürünün miktarını azaltın veya stok girişi yapın.'
+  const warning = blocked ? 'Stoku yetersiz ürünün miktarını azaltın veya stoku tamamlayın.'
     : !cart.valid ? 'Kırmızı işaretli alanları düzeltin.'
-      : short.length > 0 ? 'Stok yetersiz; kaydederseniz stok eksiye düşer.' : null;
+      : short.length > 0 ? 'Stok yetersiz; kaydederseniz stok eksiye düşer.'
+        : ids.some(expiredOf) ? 'Sepette son kullanma tarihi geçmiş stoku olan ürün var.' : null;
   return (
     <Screen footer={lines.length > 0 ? (
       <>
         <View style={styles.footerTotal}>
           <View style={styles.flex}>
-            <Txt variant="small">{lines.length} ürün{totals.discountTotal > 0 ? ` · İndirim ${formatMoney(totals.discountTotal)}` : ''}</Txt>
+            <Txt variant="small">{branchName ? `${branchName} · ` : ''}{lines.length} ürün{totals.discountTotal > 0 ? ` · İndirim ${formatMoney(totals.discountTotal)}` : ''}</Txt>
             <Txt variant="strong">Genel toplam</Txt>
           </View>
           <Txt style={styles.total}>{formatMoney(totals.total)}</Txt>
@@ -109,7 +129,9 @@ export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart:
       </>
     ) : undefined}>
       <Stack.Screen options={{ title: 'Yeni satış' }} />
-      <ProductEntry price="sale" onAdd={add} scanStatus={last ? `${last.name} · ${last.qty} ${last.unit} · Toplam ${formatMoney(totals.total)}` : undefined}>
+      <ActiveBranchBar label="Satışın yapıldığı şube" value={branchId} beforeChange={confirmBranch} onChange={setBranchId} />
+      <ProductEntry price="sale" branchId={branchId} onAdd={add}
+        scanStatus={last ? `${last.name} · ${last.qty} ${last.unit}${expiredOf(last.productId) ? ' · SKT’si geçmiş stok var!' : ''} · Toplam ${formatMoney(totals.total)}` : undefined}>
         {lines.length === 0 ? (
           <>
             <EmptyState icon="cart-outline" title="Sepet boş" message="Barkod simgesiyle okutun veya ürün adını yazın." />
@@ -127,6 +149,7 @@ export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart:
         const product = live.data?.products.find((p) => p.id === line.productId);
         const error = cart.errors[line.productId];
         const lack = shortage(line.productId, cart.items[index].quantity);
+        const expired = expiredOf(line.productId);
         const open = editing === line.productId;
         const reduced = cart.items[index].discount > 0;
         return (
@@ -149,8 +172,15 @@ export function SaleForm({ initial, onRestart }: { initial?: Product; onRestart:
             {lack ? (
               <View style={styles.row}>
                 <Txt variant="small" color={live.data?.allowNegative ? colors.warningText : colors.danger} style={styles.flex}>{lack}</Txt>
-                <Button kind="ghost" title="Stok girişi yap" onPress={() => router.push({ pathname: '/stock/adjust', params: { type: 'manual_in', productId: line.productId } })} />
+                {isElsewhere(line.productId)
+                  ? <Button kind="ghost" title="Transfer yap" onPress={() => router.push({ pathname: '/transfer/new', params: { productId: line.productId, to: branchId } })} />
+                  : <Button kind="ghost" title="Stok girişi yap" onPress={() => router.push({ pathname: '/stock/adjust', params: { type: 'manual_in', productId: line.productId } })} />}
               </View>
+            ) : null}
+            {expired ? (
+              <Pressable accessibilityRole="button" accessibilityLabel={`${line.name}: tarihi geçmiş partileri göster`} onPress={() => router.push('/expiry?status=expired')} style={styles.expired}>
+                <Notice tone="warning" icon="alert-circle-outline" text={`Tarihi geçmiş ${formatQty(expired, line.unit)} var, satışta önce o düşülür. Vereceğiniz ürünün SKT’sine bakın. Partiler için dokunun.`} />
+              </Pressable>
             ) : null}
             {open ? (
               <View style={styles.edit}>
@@ -181,5 +211,6 @@ const styles = StyleSheet.create({
   total: { fontSize: 26, fontWeight: '700', color: colors.text, fontVariant: ['tabular-nums'] },
   frequent: { gap: spacing.sm },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  expired: { minHeight: 44 },
   edit: { gap: spacing.md, borderTopWidth: 1, borderColor: colors.border, paddingTop: spacing.md },
 });

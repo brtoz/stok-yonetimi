@@ -28,7 +28,7 @@ export function ChartBlock({ chart }: { chart: ReportChart }) {
     <Section title={chart.title}>
       <Card>
         {chart.kind === 'share' ? <ShareBars items={chart.items} format={chart.format} />
-          : <TrendChart points={chart.points} type={chart.type} seriesLabel={chart.label} secondaryLabel={chart.secondary} />}
+          : <TrendChart points={chart.points} type={chart.type} seriesLabel={chart.label} secondaryLabel={chart.secondary} format={chart.format} formatAxis={chart.formatAxis} />}
       </Card>
     </Section>
   );
@@ -42,7 +42,7 @@ function Row({ row, first, last }: { row: RowView; first: boolean; last: boolean
     <>
       <View style={styles.flex}>
         <Txt variant="strong" numberOfLines={2}>{row.title}</Txt>
-        {row.subtitle ? <Txt variant="small" numberOfLines={2}>{row.subtitle}</Txt> : null}
+        {row.subtitle ? <Txt variant="small" numberOfLines={4}>{row.subtitle}</Txt> : null}
       </View>
       {row.value ? <Txt variant="strong" color={row.tone ? toneColors[row.tone].fg : undefined} style={styles.value}>{row.value}</Txt> : null}
       {href ? <Icon name="chevron-forward" size={16} color={colors.textMuted} /> : null}
@@ -64,6 +64,7 @@ export function ReportList({ result, top, bottom, topInset }: { result: ReportRe
       {top}
       {empty ? <EmptyState icon="bar-chart-outline" title={empty.title} message={empty.message} /> : (
         <>
+          {doc.branch ? <Txt variant="small">Kapsam: {doc.branch}</Txt> : null}
           <StatGrid>
             {cards.map((s) => <StatCard key={s.label} label={s.label} value={formatCell(s.type, s.value)} icon={s.icon!} tone={s.tone} />)}
           </StatGrid>

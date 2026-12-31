@@ -16,6 +16,7 @@ export interface PosTotals {
   other: number;
   refund: number;
 }
+export interface PosBranch { branchId: number; branchName: string; pos: PosTotals; groups: SalesSummary['groups']; difference: number }
 export interface DayEndData {
   day: Day;
   /** null: bütün şubeler. Şube desteğinden önceki arşivlerde bu alanlar yoktur. */
@@ -23,6 +24,8 @@ export interface DayEndData {
   branchName?: string | null;
   /** POS raporu yüklenmiş şubeler */
   posBranchIds?: number[];
+  /** Raporu olan her şubenin POS ve uygulama tutarları; eski arşivlerde yoktur. */
+  posBranches?: PosBranch[];
   timeZone: string;
   rangeStart: number;
   rangeEnd: number;
@@ -94,16 +97,18 @@ export const posDifference = (pos: PosTotals, summary: Pick<SalesSummary, 'group
  * Günün POS toplamı ve farkı. Birden fazla şubede her şube kendi satışıyla
  * karşılaştırılır; raporu olmayan şubenin satışı farka katılmaz.
  */
-export async function getPosComparison(db: Db, day: Day, branchId?: number): Promise<{ pos: PosTotals; difference: number; branchIds: number[] } | null> {
+export async function getPosComparison(db: Db, day: Day, branchId?: number): Promise<{ pos: PosTotals; difference: number; branches: PosBranch[] } | null> {
   const parts = await getPosBranchTotals(db, { from: day, to: day, branchId });
   if (!parts.length) return null;
-  let difference = 0;
+  const names = new Map((await db.all<{ id: number; name: string }>('SELECT id, name FROM branches')).map((b) => [b.id, b.name]));
+  const branches: PosBranch[] = [];
   const pos: PosTotals = { reportCount: 0, coversAll: parts.every((p) => p.pos.coversAll), total: 0, cash: 0, card: 0, other: 0, refund: 0 };
   for (const part of parts) {
-    difference += posDifference(part.pos, await getSalesSummary(db, { from: day, to: day, branchId: part.branchId }));
+    const { groups } = await getSalesSummary(db, { from: day, to: day, branchId: part.branchId });
+    branches.push({ branchId: part.branchId, branchName: names.get(part.branchId) ?? '', pos: part.pos, groups, difference: posDifference(part.pos, { groups }) });
     for (const key of ['reportCount', 'total', 'cash', 'card', 'other', 'refund'] as const) pos[key] += part.pos[key];
   }
-  return { pos, difference, branchIds: parts.map((p) => p.branchId) };
+  return { pos, difference: branches.reduce((t, b) => t + b.difference, 0), branches };
 }
 
 /** Canlı gün sonu verisi (arşivlemeden). */
@@ -126,7 +131,8 @@ export async function buildDayEnd(db: Db, day: Day, branchId?: number): Promise<
     branchName: branch?.name ?? null,
     pos: comparison?.pos ?? null,
     posDifference: comparison?.difference ?? null,
-    posBranchIds: comparison?.branchIds ?? [],
+    posBranchIds: comparison?.branches.map((b) => b.branchId) ?? [],
+    posBranches: comparison?.branches ?? [],
   };
 }
 

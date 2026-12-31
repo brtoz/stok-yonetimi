@@ -6,7 +6,7 @@ import { listPosDays, type PosDay } from '@/features/pos/service';
 import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/numbers';
 import { colors, spacing, type Tone } from '@/theme';
-import { Badge, Button, Card, EmptyState, ErrorState, Loading, Screen, Txt, useQuery } from '@/ui';
+import { Badge, BranchFilter, Button, Card, EmptyState, ErrorState, Loading, Screen, Txt, useBranches, useQuery } from '@/ui';
 
 const PAGE = 20;
 
@@ -18,36 +18,43 @@ function dayStatus(day: PosDay): { label: string; tone: Tone } {
 
 export default function PosDays() {
   const router = useRouter();
+  const [branchId, setBranchId] = useState<number | null>(null);
+  const multi = useBranches()?.multi;
+  const query = branchId ? `?branch=${branchId}` as const : '';
   const [limit, setLimit] = useState(PAGE);
-  const { data, error, loading, refresh } = useQuery((db) => listPosDays(db, limit), [limit]);
+  const { data, error, loading, refresh } = useQuery((db) => listPosDays(db, limit, branchId ?? undefined), [limit, branchId]);
   return (
     <Screen scroll={false} footer={data?.days.length ? (
       <View style={styles.actions}>
-        <Button kind="secondary" icon="create-outline" title="Elle gir" onPress={() => router.push('/pos/manual')} style={styles.flex} />
-        <Button icon="document-attach-outline" title="Dosya aktar" onPress={() => router.push('/pos/import')} style={styles.flex} />
+        <Button kind="secondary" icon="create-outline" title="Elle gir" onPress={() => router.push(`/pos/manual${query}`)} style={styles.flex} />
+        <Button icon="document-attach-outline" title="Dosya aktar" onPress={() => router.push(`/pos/import${query}`)} style={styles.flex} />
       </View>
     ) : undefined}>
       <Stack.Screen options={{ title: 'POS / kasa eşleştirme' }} />
       {loading && !data ? <Loading /> : error && !data ? <ErrorState message={error} onRetry={() => void refresh()} /> : (
-        <FlatList data={data?.days} keyExtractor={(d) => d.day} contentContainerStyle={styles.list}
+        <FlatList data={data?.days} keyExtractor={(d) => `${d.day}-${d.branchId}`} contentContainerStyle={styles.list}
           onEndReached={() => { if (data?.hasMore && data.days.length >= limit) setLimit(limit + PAGE); }}
+          ListHeaderComponent={multi ? <BranchFilter value={branchId} onChange={(id) => { setBranchId(id); setLimit(PAGE); }} /> : undefined}
           ListFooterComponent={data?.hasMore ? <Loading /> : undefined}
           ListEmptyComponent={(
             <View>
-              <EmptyState icon="git-compare-outline" title="Henüz rapor yok"
+              <EmptyState icon="git-compare-outline" title={branchId ? 'Bu şubenin raporu yok' : 'Henüz rapor yok'}
                 message="POS cihazının veya kasanın raporunu ekleyin; satışlarınızla karşılaştırıp farkları gösterelim." />
               <View style={styles.emptyActions}>
-                <Button icon="document-attach-outline" title="Excel veya CSV aktar" onPress={() => router.push('/pos/import')} />
-                <Button kind="secondary" icon="create-outline" title="Toplamları elle gir" onPress={() => router.push('/pos/manual')} />
+                <Button icon="document-attach-outline" title="Excel veya CSV aktar" onPress={() => router.push(`/pos/import${query}`)} />
+                <Button kind="secondary" icon="create-outline" title="Toplamları elle gir" onPress={() => router.push(`/pos/manual${query}`)} />
               </View>
             </View>
           )}
           renderItem={({ item }) => {
             const status = dayStatus(item);
             return (
-              <Card onPress={() => router.push(`/pos/${item.day}`)} accessibilityLabel={`${formatDay(item.day)}, ${status.label}, fark ${formatMoney(item.difference)}`}>
+              <Card onPress={() => router.push(`/pos/${item.day}?branch=${item.branchId}`)} accessibilityLabel={`${formatDay(item.day)}${multi ? `, ${item.branchName}` : ''}, ${status.label}, fark ${formatMoney(item.difference)}`}>
                 <View style={styles.row}>
-                  <Txt variant="heading" style={styles.flex}>{formatDay(item.day)}</Txt>
+                  <View style={styles.flex}>
+                    <Txt variant="heading">{formatDay(item.day)}</Txt>
+                    {multi ? <Txt variant="small">{item.branchName}</Txt> : null}
+                  </View>
                   <Badge {...status} />
                 </View>
                 <View style={styles.row}>

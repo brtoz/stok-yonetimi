@@ -141,6 +141,8 @@ export function cancelSale(db: Db, id: number, reason?: string): Promise<void> {
     if (!sale) throw new AppError('Satış bulunamadı.', 'not_found');
     if (sale.status === 'cancelled') throw new AppError('Bu satış zaten iptal edilmiş.');
     if (sale.status !== 'completed') throw new AppError('İadesi olan satış iptal edilemez; kalan ürünleri iade alın.');
+    const closed = await tx.get<{ name: string }>('SELECT name FROM branches WHERE id = ? AND is_active = 0', [sale.branch_id]);
+    if (closed) throw new AppError(`${closed.name} şubesi kapalı. Satışı iptal etmek yerine ürünleri iade alın ya da önce şubeyi açın.`, 'closed_branch');
     const items = await tx.all<SaleItem>('SELECT * FROM sale_items WHERE sale_id = ?', [id]);
     const now = Date.now();
     const done = new Map<number, number>();
@@ -148,7 +150,7 @@ export function cancelSale(db: Db, id: number, reason?: string): Promise<void> {
       const skip = done.get(item.product_id) ?? 0;
       done.set(item.product_id, skip + item.quantity);
       await applyMovement(tx, {
-        productId: item.product_id, branchId: sale.branch_id, type: 'sale_cancel', quantity: item.quantity, unitCostX100: item.unit_cost_snapshot_x100,
+        productId: item.product_id, branchId: sale.branch_id, type: 'sale_cancel', quantity: item.quantity, unitCostX100: item.unit_cost_snapshot_x100, costTotal: item.cost_total,
         pieces: await soldPieces(tx, id, item.product_id, skip, item.quantity, item.unit_cost_snapshot_x100),
         referenceType: 'sale_cancel', referenceId: id, description: `${sale.transaction_number} iptali`, now,
       });
@@ -203,7 +205,7 @@ export function createReturn(db: Db, input: ReturnInput): Promise<number> {
       await tx.run('UPDATE sale_items SET returned_quantity = returned_quantity + ? WHERE id = ?', [line.quantity, item.id]);
       if (line.restockable) {
         await applyMovement(tx, {
-          productId: item.product_id, branchId, type: 'return_in', quantity: line.quantity, unitCostX100: item.unit_cost_snapshot_x100,
+          productId: item.product_id, branchId, type: 'return_in', quantity: line.quantity, unitCostX100: item.unit_cost_snapshot_x100, costTotal: share(item.cost_total),
           pieces: await soldPieces(tx, input.saleId, item.product_id, before!.n, line.quantity, item.unit_cost_snapshot_x100),
           referenceType: 'sale_return', referenceId: returnId, description: `${sale.transaction_number} iadesi`, now,
         });
@@ -284,6 +286,9 @@ export const getSalePayments = (db: Db, id: number) => db.all<SalePayment>('SELE
 export interface SaleReturnRow {
   return_id: number;
   sale_id: number;
+  /** Malın ve paranın geri alındığı şube */
+  branch_id: number;
+  branch_name: string;
   transaction_number: string;
   product_name: string;
   unit: string;
@@ -311,9 +316,9 @@ export function listReturns(db: Db, filter: { saleId?: number; range?: DayRange;
     params.push(filter.range.from, filter.range.to);
   }
   return db.all<SaleReturnRow>(
-    `SELECT r.id AS return_id, r.sale_id, s.transaction_number, si.product_name, p.unit, ri.quantity, ri.amount, ri.restockable,
+    `SELECT r.id AS return_id, r.sale_id, r.branch_id, br.name AS branch_name, s.transaction_number, si.product_name, p.unit, ri.quantity, ri.amount, ri.restockable,
             r.reason, r.refund_method, r.return_day, r.created_at
-       FROM sale_return_items ri JOIN sale_returns r ON r.id = ri.return_id JOIN sales s ON s.id = r.sale_id
+       FROM sale_return_items ri JOIN sale_returns r ON r.id = ri.return_id JOIN branches br ON br.id = r.branch_id JOIN sales s ON s.id = r.sale_id
        JOIN sale_items si ON si.id = ri.sale_item_id JOIN products p ON p.id = si.product_id
       WHERE ${where.join(' AND ')} ORDER BY ri.id DESC`, params);
 }

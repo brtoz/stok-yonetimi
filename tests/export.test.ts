@@ -3,7 +3,7 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { REPORT_TYPES } from '@/features/reports/catalog';
-import { dayEndReport, posLines } from '@/features/reports/dayEnd';
+import { dayEndBranch, dayEndReport, posLines } from '@/features/reports/dayEnd';
 import { loadReport, trendRange } from '@/features/reports/load';
 import { getPosDays, unitTotals } from '@/features/reports/queries';
 import { csvCell, csvText, toCsv } from '@/lib/export/csv';
@@ -13,6 +13,7 @@ import { columnName, sheetNames, toXlsx } from '@/lib/export/xlsxWrite';
 import { buildDayEnd, closeDay, getClosing } from '@/services/dayEnd';
 import { cancelSale, createReturn, createSale, getSaleItems } from '@/services/sales';
 import { createPurchase } from '@/services/purchases';
+import { saveBranch, transferStock } from '@/services/branches';
 import { updateSettings } from '@/services/settings';
 
 import { addProduct, testDb } from './helpers';
@@ -120,7 +121,10 @@ describe('raporlar', () => {
     const sale = await createSale(db, { items: [{ productId: a, quantity: 3000, unitPrice: 3000 }, { productId: b, quantity: 500, unitPrice: 30_000 }], payments: [{ method: 'cash', amount: 9000 }, { method: 'credit_card', amount: 15_000 }] });
     await createReturn(db, { saleId: sale, items: [{ saleItemId: (await getSaleItems(db, sale))[0].id, quantity: 1000, restockable: false }], refundMethod: 'cash', reason: 'Hasarlı' });
     await cancelSale(db, await createSale(db, { items: [{ productId: a, quantity: 1000, unitPrice: 3000 }], payments: [{ method: 'cash', amount: 3000 }] }), 'Yanlış');
-    return { db, a };
+    await createPurchase(db, { items: [{ productId: b, quantity: 2000, unitPrice: 20_000, expiryDate: '2026-12-30', batchNumber: 'P1' }], paymentMethod: 'cash', paidAmount: 0 });
+    const depot = await saveBranch(db, { name: 'Arka depo', kind: 'warehouse' });
+    await transferStock(db, { fromBranchId: 1, toBranchId: depot, items: [{ productId: a, quantity: 5000 }] });
+    return { db, a, b, depot };
   }
 
   it.each(['included', 'excluded'] as const)('bütün türler yüklenir, üç biçimde de yazılır; alt toplam satırlarla tutar (KDV %s)', async (profitVat) => {
@@ -143,6 +147,53 @@ describe('raporlar', () => {
         }
       }
     }
+  });
+  it('şube seçilince her tablo o şubeyi gösterir ve dışa aktarımda şube adı yazar', async () => {
+    const { db, a, depot } = await seed();
+    const load = (type: (typeof REPORT_TYPES)[number], branchId?: number) => loadReport(db, type, { ...range, branchId }, 'revenue');
+    const main = await load('stock', 1);
+    const other = await load('stock', depot);
+    const stat = (r: typeof main, label: string) => r.doc.stats.find((s) => s.label === label)!.value as number;
+    // Depo: 5 çikolata × ₺20; Merkez: (47 − 5) × ₺20 + 11,5 kg × ₺200 (tekrar satılamayan iade stoğa dönmez)
+    expect([stat(main, 'Stokun maliyet değeri'), stat(other, 'Stokun maliyet değeri')]).toEqual([84_000 + 230_000, 10_000]);
+    expect(other.doc.tables[1].rows.map((r) => [r[0], r[3]])).toEqual([['Çikolata', 5000]]);
+    expect((await load('daily', depot)).empty).toBeDefined();
+    expect((await load('purchases', depot)).empty).toBeDefined();
+    expect((await load('returns', depot)).empty).toBeDefined();
+    expect(toCsv(other.doc)).toContain('Şube;Arka depo');
+    expect(toHtml((await load('daily')).doc)).toContain('Tüm şubeler');
+    expect(other.doc.fileName).toBe('stok-raporu-arka-depo-2026-12-31');
+    await createSale(db, { branchId: depot, items: [{ productId: a, quantity: 2000, unitPrice: 3000 }], payments: [{ method: 'credit_card', amount: 6000 }] });
+    const compared = await load('branches');
+    // Merkez: 24.000 satış − 3.000 iade; kâr 21.000 − 16.000 maliyet. Depo: 6.000 − 4.000
+    expect(compared.doc.tables[0].rows.map((r) => [r[0], r[1], r[2], r[4], r[5]])).toEqual([['Merkez', 21_000, 5000, 2, 314_000], ['Arka depo', 6000, 2000, 1, 6000]]);
+    const days = await load('pos');
+    expect(new Set(days.doc.tables[0].view.map((v) => v.key)).size).toBe(2);
+    expect(days.doc.tables[0].view.map((v) => v.href)).toEqual([`/pos/${day}?branch=1`, `/pos/${day}?branch=${depot}`]);
+  });
+  it('tek şubede rapor şubeden söz etmez', async () => {
+    const db = await testDb();
+    expect((await loadReport(db, 'daily', range, 'revenue')).doc.branch).toBeUndefined();
+  });
+  it('SKT raporu: risk altındaki maliyet duruma göre', async () => {
+    const { db } = await seed();
+    const { doc: d } = await loadReport(db, 'expiry', range, 'revenue');
+    expect(d.tables.map((t) => [t.title, t.total?.at(-1)])).toEqual([['Tarihi geçti', 40_000]]);
+    expect(d.stats[0].value).toBe(40_000);
+  });
+  it('gün sonu: yalnız raporu olan şubeler karşılaştırılır; şube arşivde yazar', async () => {
+    const { db, a, depot } = await seed();
+    await createSale(db, { branchId: depot, items: [{ productId: a, quantity: 1000, unitPrice: 3000 }], payments: [{ method: 'credit_card', amount: 3000 }] });
+    const pos = (branch: number, amount: number, type: string) => db.run(
+      "INSERT INTO pos_reports (report_day, branch_id, report_type, source, total_amount, card_amount, created_at) VALUES (?, ?, ?, 'manual', ?, ?, 1)", [day, branch, type, amount, amount]);
+    await pos(depot, 3500, 'pos');
+    expect(posLines(await buildDayEnd(db, day))).toEqual([{ key: 'card', label: 'Kart', app: 3000, pos: 3500, difference: 500 }]);
+    await pos(1, 21_000, 'register');
+    // Merkez kasa raporu bütün tahsilatı (24.000 − 3.000 nakit iade) kapsar
+    const lines = posLines(await buildDayEnd(db, day));
+    expect(lines.map((l) => [l.app, l.pos, l.difference])).toEqual([[21_000, 21_000, 0], [3000, 3500, 500], [24_000, 24_500, 500]]);
+    const closing = (await getClosing(db, await closeDay(db, day, undefined, depot)))!;
+    expect([dayEndBranch(closing.data, true), dayEndBranch({}, true), dayEndBranch({}, false)]).toEqual(['Arka depo', 'Tüm şubeler', undefined]);
   });
   it('boş veritabanında bütün türler boş durum verir', async () => {
     const db = await testDb();

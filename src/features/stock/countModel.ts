@@ -6,7 +6,7 @@ import type { CountLine } from '@/services/stock';
 
 export interface DraftLine {
   product: Product;
-  /** Satırın eklendiği andaki sistem stoku */
+  /** Satırın eklendiği anda sayılan şubenin sistem stoku */
   system: number;
   counted: string;
   /** Sayım sürerken stok değiştiyse kullanıcıya gösterilen uyarı */
@@ -16,13 +16,13 @@ export interface DraftLine {
 /** Okutulan her adet sayımı bir artırır; tartılan üründe miktar elle girilir. */
 export function addScanned(lines: DraftLine[], product: Product): DraftLine[] {
   const existing = lines.find((l) => l.product.id === product.id);
-  const line = existing ?? { product, system: product.stock_quantity, counted: '' };
+  const line = existing ?? { product, system: product.branch_stock, counted: '' };
   const counted = isFractional(product.unit) ? line.counted : qtyToInput((parseQty(line.counted) ?? 0) + QTY);
   return [{ ...line, counted, notice: undefined }, ...lines.filter((l) => l !== existing)];
 }
 export function addPicked(lines: DraftLine[], product: Product): DraftLine[] {
   const existing = lines.find((l) => l.product.id === product.id);
-  return [existing ?? { product, system: product.stock_quantity, counted: '' }, ...lines.filter((l) => l !== existing)];
+  return [existing ?? { product, system: product.branch_stock, counted: '' }, ...lines.filter((l) => l !== existing)];
 }
 
 export function lineError(line: DraftLine): string | null {
@@ -48,6 +48,10 @@ export function refreshLines(lines: DraftLine[], levels: Map<number, number>): {
   // Yenilenen satırlar gözden kaçmasın diye başa alınır.
   return { changed, lines: changed ? [...next.filter((l, i) => l !== lines[i]), ...next.filter((l, i) => l === lines[i])] : lines };
 }
+
+/** Sayım başka şubeye alınır: raftaki sayım aynı kalır, sistem stoku yeni şubeden okunur. */
+export const moveLines = (lines: DraftLine[], levels: Map<number, number>): DraftLine[] =>
+  lines.map((line) => ({ ...line, system: levels.get(line.product.id) ?? 0, notice: undefined }));
 
 export const toCountLines = (lines: DraftLine[]): CountLine[] =>
   lines.map((l) => {

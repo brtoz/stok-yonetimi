@@ -9,21 +9,27 @@ import { formatDay, isDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/numbers';
 import { colors, spacing, toneColors } from '@/theme';
 import {
-  Badge, Button, Card, Chip, ChipRow, confirm, Divider, EmptyState, ErrorState, Icon, IconButton, ListRow, Loading, Notice, Screen, Section, Sheet, toast,
-  Txt, useAction, useQuery,
+  Badge, BranchField, Button, Card, Chip, ChipRow, confirm, Divider, EmptyState, ErrorState, Icon, IconButton, ListRow, Loading, Notice, Screen, Section, Sheet, toast,
+  Txt, useAction, useBranches, useQuery,
 } from '@/ui';
 
 export default function PosDayScreen() {
-  const { day } = useLocalSearchParams<{ day: string }>();
+  const { day, branch } = useLocalSearchParams<{ day: string; branch?: string }>();
+  const branches = useBranches();
+  const [chosen, setChosen] = useState<number | null>(Number(branch) || null);
+  const branchId = chosen ?? branches?.activeId ?? null;
   const router = useRouter();
   const valid = isDay(day);
-  const { data, error, loading, refresh } = useQuery(async (db) => (valid ? getDayDetail(db, day) : null), [day]);
+  const { data, error, loading, refresh } = useQuery(async (db) => (valid && branchId ? getDayDetail(db, day, branchId) : null), [day, branchId]);
+  // Şube bilgisi gelmeden "rapor yok" yazılmasın
+  const waiting = valid && !branchId;
   return (
     <Screen scroll={false}>
       <Stack.Screen options={{ title: valid ? formatDay(day) : 'Eşleştirme' }} />
-      {loading && !data ? <Loading /> : error && !data ? <ErrorState message={error} onRetry={() => void refresh()} /> : data ? <Detail detail={data} /> : (
-        <EmptyState icon="git-compare-outline" title={valid ? 'Bu günün raporu yok' : 'Geçersiz tarih'} message={valid ? 'Karşılaştırmak için POS veya kasa raporu ekleyin.' : undefined}
-          action={{ label: 'Dosya aktar', onPress: () => router.push('/pos/import') }} />
+      {branches?.multi ? <View style={styles.branch}><BranchField value={branchId} onChange={setChosen} /></View> : null}
+      {(loading || waiting) && !data ? <Loading /> : error && !data ? <ErrorState message={error} onRetry={() => void refresh()} /> : data ? <Detail key={`${data.day}-${data.branchId}`} detail={data} /> : (
+        <EmptyState icon="git-compare-outline" title={valid ? (branches?.multi ? 'Bu şubenin o güne ait raporu yok' : 'Bu günün raporu yok') : 'Geçersiz tarih'} message={valid ? 'Karşılaştırmak için POS veya kasa raporu ekleyin.' : undefined}
+          action={{ label: 'Dosya aktar', onPress: () => router.push(`/pos/import?branch=${branchId}`) }} />
       )}
     </Screen>
   );
@@ -111,8 +117,8 @@ function Summary({ detail }: { detail: DayDetail }) {
       { label: 'Nakit', pos: pos.cash, app: app.cash }, { label: 'Kart', pos: pos.card, app: app.card }, { label: 'Diğer', pos: pos.other, app: app.other },
     ].filter((r) => r.pos || r.app) : []),
   ];
-  const save = async (reason: Parameters<typeof saveDayNote>[2], notes: string) => {
-    const done = await run(async (db) => { await saveDayNote(db, detail.day, reason, notes); return true; });
+  const save = async (reason: Parameters<typeof saveDayNote>[3], notes: string) => {
+    const done = await run(async (db) => { await saveDayNote(db, detail.day, detail.branchId, reason, notes); return true; });
     if (!done) return;
     toast('Açıklama kaydedildi');
     setEditing(false);
@@ -163,7 +169,7 @@ function Reports({ detail }: { detail: DayDetail }) {
     if (last && router.canGoBack()) router.back();
   };
   return (
-    <Section title={detail.reports.length > 1 ? `Raporlar (${detail.reports.length})` : 'Rapor'} action={{ label: 'Rapor ekle', onPress: () => router.push('/pos/import') }}>
+    <Section title={detail.reports.length > 1 ? `Raporlar (${detail.reports.length})` : 'Rapor'} action={{ label: 'Rapor ekle', onPress: () => router.push(`/pos/import?branch=${detail.branchId}`) }}>
       <Card>
         {detail.reports.map((r, i) => (
           <View key={r.id}>
@@ -213,6 +219,7 @@ const Side = ({ label, text, amount }: { label: string; text: string; amount: nu
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   list: { padding: spacing.lg, paddingBottom: spacing.xl, gap: spacing.md },
+  branch: { paddingHorizontal: spacing.lg, paddingTop: spacing.sm },
   header: { gap: spacing.lg },
   none: { textAlign: 'center', padding: spacing.xl },
   counts: { flexDirection: 'row', gap: spacing.xs, paddingHorizontal: spacing.sm },

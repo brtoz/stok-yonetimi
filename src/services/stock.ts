@@ -47,6 +47,8 @@ interface MovementInput {
   branchId?: number;
   /** Girişlerde partinin birim maliyeti; verilmezse ürünün güncel maliyeti. */
   unitCostX100?: number;
+  /** Girişin toplam değeri; asıl çıkışın tutarı birim maliyet yuvarlamasıyla değişmesin (transfer, iptal, iade). */
+  costTotal?: number;
   /** Girişte açılacak partiler (transfer, iade, SKT'li alış). Miktarları toplamı `quantity` olmalıdır. */
   pieces?: BatchPiece[];
   /** Çıkışta yalnızca bu parti tüketilir (SKT'si geçmiş partiyi fireye ayırma). */
@@ -54,7 +56,7 @@ interface MovementInput {
   referenceType?: string;
   referenceId?: number;
   description?: string | null;
-  /** Çıkışta önce bu alışın partileri tüketilir (alış iptali). */
+  /** Çıkışta önce bu alıştan gelen partiler tüketilir; transfer ya da iadeyle dönmüş olanlar dahil (alış iptali). */
   preferPurchaseId?: number;
   now?: number;
 }
@@ -104,8 +106,10 @@ export async function applyMovement(tx: Db, input: MovementInput) {
 
   const settings = await getSettings(tx);
   const branchId = input.branchId ?? settings.activeBranchId;
-  const branch = await tx.get<{ name: string }>('SELECT name FROM branches WHERE id = ?', [branchId]);
+  const branch = await tx.get<{ name: string; is_active: number }>('SELECT name, is_active FROM branches WHERE id = ?', [branchId]);
   if (!branch) throw new AppError('Şube bulunamadı.', 'not_found');
+  // Kapalı şubeye giren mal satılamaz ve taşınamaz hâlde kalırdı.
+  if (!branch.is_active) throw new AppError(`${branch.name} şubesi kapalı, stok hareketi yazılamaz. Önce şubeyi açın.`, 'closed_branch');
 
   const stock = product.stock_quantity;
   const newStock = stock + quantity;
@@ -121,7 +125,7 @@ export async function applyMovement(tx: Db, input: MovementInput) {
 
   if (quantity > 0) {
     unitCost = input.unitCostX100 ?? fallbackCost;
-    total = costTotal(quantity, unitCost);
+    total = input.costTotal ?? costTotal(quantity, unitCost);
     pieces = input.pieces ?? [{ quantity, unitCostX100: unitCost, batchNumber: null, expiryDate: null, originId: null }];
     if (pieces.reduce((sum, p) => sum + p.quantity, 0) !== quantity || pieces.some((p) => p.quantity <= 0)) {
       throw new AppError(`${product.name}: parti miktarlarının toplamı girilen miktara eşit olmalıdır.`);
@@ -141,8 +145,10 @@ export async function applyMovement(tx: Db, input: MovementInput) {
     const batches = await tx.all<{ id: number; remaining: number; unit_cost_x100: number; batch_number: string | null; expiry_date: Day | null; origin_id: number | null }>(
       `SELECT b.* FROM product_batches b
          LEFT JOIN stock_movements m ON m.id = b.movement_id
+         LEFT JOIN product_batches o ON o.id = b.origin_id
+         LEFT JOIN stock_movements om ON om.id = COALESCE(o.movement_id, b.movement_id)
         WHERE b.product_id = ? AND b.branch_id = ? AND b.remaining > 0 AND (? IS NULL OR b.id = ?)
-        ORDER BY (m.reference_type = 'purchase' AND m.reference_id = ?) DESC, ${BATCH_ORDER}`,
+        ORDER BY (om.reference_type = 'purchase' AND om.reference_id = ?) DESC, ${BATCH_ORDER}`,
       [productId, branchId, input.batchId ?? null, input.batchId ?? null, input.preferPurchaseId ?? -1],
     );
     let left = out;
@@ -194,13 +200,17 @@ export async function applyMovement(tx: Db, input: MovementInput) {
   if (quantity > 0) {
     // Şubede eksi stok varsa gelen malın o kadarı zaten satılmıştır; partide yalnızca kalan tutulur.
     let absorbed = Math.min(quantity, Math.max(0, -branchStock));
+    const used = new Map<BatchPiece, number>();
+    // Önce partisiz çıkmış pay düşülür: iptal edilen satışta SKT'li mal gerçekten rafa dönmüştür.
+    for (const p of [...pieces.filter((x) => x.originId === null), ...pieces.filter((x) => x.originId !== null)]) {
+      used.set(p, Math.min(absorbed, p.quantity));
+      absorbed -= used.get(p)!;
+    }
     for (const p of pieces) {
-      const used = Math.min(absorbed, p.quantity);
-      absorbed -= used;
       await tx.run(
         `INSERT INTO product_batches (product_id, branch_id, movement_id, quantity, remaining, unit_cost_x100, batch_number, expiry_date, origin_id, created_at)
          VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        [productId, branchId, movementId, p.quantity, p.quantity - used, p.unitCostX100, blankToNull(p.batchNumber), p.expiryDate, p.originId, now],
+        [productId, branchId, movementId, p.quantity, p.quantity - used.get(p)!, p.unitCostX100, blankToNull(p.batchNumber), p.expiryDate, p.originId, now],
       );
     }
   }
@@ -388,15 +398,15 @@ export const getStockCountItems = (db: Db, countId: number) =>
 /** Hareketler, toplam stok, şube stoku ve parti kalanlarının tutarlılığını denetler; sorunlu ürünleri döner. */
 export const verifyStockIntegrity = (db: Db) =>
   db.all<{ id: number; name: string; stock_quantity: number; movement_total: number; batch_total: number }>(
-    `SELECT p.id, p.name, p.stock_quantity,
-            COALESCE((SELECT SUM(quantity) FROM stock_movements WHERE product_id = p.id), 0) AS movement_total,
-            COALESCE((SELECT SUM(remaining) FROM product_batches WHERE product_id = p.id), 0) AS batch_total
-       FROM products p
-      WHERE p.stock_quantity <> COALESCE((SELECT SUM(quantity) FROM stock_movements WHERE product_id = p.id), 0)
-         OR p.stock_quantity <> COALESCE((SELECT SUM(quantity) FROM product_stock WHERE product_id = p.id), 0)
-         OR EXISTS (SELECT 1 FROM branches br WHERE
-              COALESCE((SELECT quantity FROM product_stock s WHERE s.product_id = p.id AND s.branch_id = br.id), 0)
-                <> COALESCE((SELECT SUM(quantity) FROM stock_movements m WHERE m.product_id = p.id AND m.branch_id = br.id), 0)
-              OR MAX(0, COALESCE((SELECT quantity FROM product_stock s WHERE s.product_id = p.id AND s.branch_id = br.id), 0))
-                <> COALESCE((SELECT SUM(remaining) FROM product_batches b WHERE b.product_id = p.id AND b.branch_id = br.id), 0))`,
+    `WITH parts AS (
+        SELECT product_id, branch_id, SUM(moved) AS moved, SUM(stocked) AS stocked, SUM(batched) AS batched FROM (
+          SELECT product_id, branch_id, SUM(quantity) AS moved, 0 AS stocked, 0 AS batched FROM stock_movements GROUP BY product_id, branch_id
+          UNION ALL SELECT product_id, branch_id, 0, quantity, 0 FROM product_stock
+          UNION ALL SELECT product_id, branch_id, 0, 0, SUM(remaining) FROM product_batches WHERE remaining > 0 GROUP BY product_id, branch_id
+        ) GROUP BY product_id, branch_id),
+      totals AS (SELECT product_id, SUM(moved) AS moved, SUM(stocked) AS stocked, SUM(batched) AS batched,
+          MAX(stocked <> moved OR MAX(0, stocked) <> batched) AS broken FROM parts GROUP BY product_id)
+      SELECT p.id, p.name, p.stock_quantity, COALESCE(t.moved, 0) AS movement_total, COALESCE(t.batched, 0) AS batch_total
+        FROM products p LEFT JOIN totals t ON t.product_id = p.id
+       WHERE p.stock_quantity <> COALESCE(t.moved, 0) OR p.stock_quantity <> COALESCE(t.stocked, 0) OR COALESCE(t.broken, 0)`,
   );

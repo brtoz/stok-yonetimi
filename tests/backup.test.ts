@@ -9,8 +9,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDb } from '@/db/createDb';
 import { migrate } from '@/db/schema';
 import type { RawDriver } from '@/db/types';
-import { isImageName, toMemoryImage, validateBackup } from '@/lib/backupCheck';
+import { DEVICE_SETTINGS_SQL, isImageName, keepDeviceSettings, toMemoryImage, validateBackup } from '@/lib/backupCheck';
 import { readZipEntries, readZipEntry, zipWriter, type ReadAt } from '@/lib/zip';
+import { getSettings, updateSettings, type Settings } from '@/services/settings';
 
 const reader = (bytes: Uint8Array): ReadAt => async (offset, length) => bytes.slice(offset, offset + length);
 const join8 = (chunks: Uint8Array[]) => new Uint8Array(Buffer.concat(chunks));
@@ -106,6 +107,27 @@ describe('yedek denetimi', () => {
       await raw.exec(drop);
       await expect(validateBackup(raw)).rejects.toMatchObject({ code: 'invalid_backup' });
     }
+  });
+
+  it('telefona özgü ayarlar yedekten alınmaz, ötekiler taşınır', async () => {
+    const make = async (values: Partial<Settings>) => {
+      const raw = driver(new DatabaseSync(':memory:'));
+      await migrate(raw);
+      const db = createDb(raw);
+      await updateSettings(db, values);
+      return { raw, db };
+    };
+    const old = { businessName: 'Bakkal', driveKeep: 14, notifyTime: '08:00', driveAuto: true, driveLastAt: 5, driveLastError: 'x', notificationsEnabled: true };
+    const fresh = await make({});
+    const toNewPhone = await make(old);
+    await keepDeviceSettings(toNewPhone.raw, await fresh.db.all(DEVICE_SETTINGS_SQL));
+    expect(await getSettings(toNewPhone.db)).toMatchObject({
+      businessName: 'Bakkal', driveKeep: 14, notifyTime: '08:00', driveAuto: false, driveLastAt: null, driveLastError: null, notificationsEnabled: false,
+    });
+    const live = await make({ driveAuto: true, driveLastAt: 99, notificationsEnabled: false });
+    const samePhone = await make(old);
+    await keepDeviceSettings(samePhone.raw, await live.db.all(DEVICE_SETTINGS_SQL));
+    expect(await getSettings(samePhone.db)).toMatchObject({ driveAuto: true, driveLastAt: 99, driveLastError: null, notificationsEnabled: false });
   });
 
   it('klasör dışına çıkan görsel adlarını kabul etmez', () => {

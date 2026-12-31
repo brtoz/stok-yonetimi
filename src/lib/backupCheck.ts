@@ -1,5 +1,6 @@
 import { migrate, SCHEMA_OBJECTS, SCHEMA_VERSION } from '@/db/schema';
 import type { RawDriver } from '@/db/types';
+import type { Settings } from '@/services/settings';
 
 import { AppError } from './errors';
 
@@ -41,6 +42,20 @@ export async function validateBackup(raw: RawDriver): Promise<void> {
   // Yükseltme bittikten sonra bütün tablo ve görünümler bulunmalı; eksik biri ancak ekran açılınca fark edilirdi.
   const present = new Set((await raw.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type IN ('table','view')", [])).map((r) => r.name));
   if (SCHEMA_OBJECTS.some((name) => !present.has(name))) throw corrupt();
+}
+
+/**
+ * Bu telefonun Google oturumunu, Drive durumunu ve bildirim iznini anlatan ayarlar. Yedekten alınmazlar:
+ * başka telefona yüklenen yedek, orada verilmemiş bir izni ya da açılmamış bir oturumu varmış gibi göstermemelidir.
+ */
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['notificationsEnabled', 'driveAuto', 'driveLastAt', 'driveLastError'];
+const deviceKeys = DEVICE_SETTINGS.map((k) => `'${k}'`).join(',');
+export const DEVICE_SETTINGS_SQL = `SELECT key, value FROM settings WHERE key IN (${deviceKeys})`;
+
+/** Yedekteki telefona özgü ayarların yerine canlı veritabanındakileri koyar; canlıda yoksa varsayılan geçerli olur. */
+export async function keepDeviceSettings(backup: Pick<RawDriver, 'run'>, live: { key: string; value: string }[]): Promise<void> {
+  await backup.run(`DELETE FROM settings WHERE key IN (${deviceKeys})`, []);
+  for (const { key, value } of live) await backup.run('INSERT INTO settings (key, value) VALUES (?, ?)', [key, value]);
 }
 
 /** Yedekteki ya da veritabanındaki görsel adı; klasör dışına çıkabilecek adlar reddedilir. */

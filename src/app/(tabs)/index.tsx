@@ -3,12 +3,16 @@ import { Fragment, useEffect, useState } from 'react';
 import { AppState, Pressable, StyleSheet, View } from 'react-native';
 
 import type { Db } from '@/db/types';
+import { ActiveBranchBar } from '@/features/branches/ActiveBranchBar';
+import { NotificationBell } from '@/features/notifications/Bell';
 import { trendRange } from '@/features/reports/load';
-import { getStockByUnit, unitTotals } from '@/features/reports/queries';
+import { getStockByUnit, getTransferable, unitTotals } from '@/features/reports/queries';
 import { formatDay, toDay } from '@/lib/dates';
 import { formatMoney, formatPercent, formatQty } from '@/lib/numbers';
+import { listExpiring, type ExpiringBatch, type ExpiryStatus } from '@/services/batches';
+import { listBranches } from '@/services/branches';
 import { listProducts } from '@/services/products';
-import { getDashboard, getProductSales, getSalesSeries, type Bucket } from '@/services/reports';
+import { getDashboard, getProductSales, getStockReport, getSalesSeries, type Bucket } from '@/services/reports';
 import { getSettings, methodNote } from '@/services/settings';
 import { colors, spacing, toneColors, type Tone } from '@/theme';
 import {
@@ -27,25 +31,41 @@ const ACTIONS: { label: string; icon: IconName; href: Href; tone?: Tone }[] = [
 const BUCKETS: { value: Bucket; label: string }[] = [{ value: 'day', label: 'Günlük' }, { value: 'week', label: 'Haftalık' }, { value: 'month', label: 'Aylık' }];
 const SPANS: Record<Bucket, string> = { day: 'Son 7 gün', week: 'Son 8 hafta', month: 'Son 12 ay' };
 
-async function load(db: Db, bucket: Bucket) {
+async function load(db: Db, bucket: Bucket, wholeBusiness: boolean) {
   const today = toDay();
   const settings = await getSettings(db);
+  const branches = await listBranches(db);
+  const active = branches.length > 1 && !wholeBusiness ? branches.find((b) => b.id === settings.activeBranchId) : undefined;
+  const branchId = active?.id;
+  const expiring = await listExpiring(db, { branchId });
+  // Aynı ürünün birden çok partisi olabilir; adlar bir kez yazılır.
+  const expiry = (...status: ExpiryStatus[]) => {
+    const items = expiring.filter((b: ExpiringBatch) => status.includes(b.status));
+    const productNames = [...new Set(items.map((b) => b.product_name))];
+    return { count: items.length, names: `${productNames.slice(0, 3).join(', ')}${productNames.length > 3 ? ` ve ${productNames.length - 3} ürün daha` : ''}` };
+  };
   const names = async (stock: 'out' | 'critical') => (await listProducts(db, { stock, limit: 3 })).map((p) => p.name).join(', ');
   return {
     today, bucket, businessName: settings.businessName, method: methodNote(settings),
-    dashboard: await getDashboard(db),
-    stockText: await getStockByUnit(db),
-    sold: unitTotals(await getProductSales(db, { from: today, to: today })),
+    multi: branches.length > 1, branchId,
+    dashboard: await getDashboard(db, branchId),
+    // Tükenme ve kritik uyarısı işletmenin toplam stokuna bakar.
+    stockAlerts: await getStockReport(db),
+    transferable: active?.kind === 'branch' ? await getTransferable(db, active.id) : [],
+    expired: expiry('expired'), expiresToday: expiry('today'), expiresSoon: expiry('soon'),
+    stockText: await getStockByUnit(db, branchId),
+    sold: unitTotals(await getProductSales(db, { from: today, to: today, branchId })),
     outNames: await names('out'),
     criticalNames: await names('critical'),
-    series: await getSalesSeries(db, trendRange(bucket, today), bucket),
+    series: await getSalesSeries(db, { ...trendRange(bucket, today), branchId }, bucket),
   };
 }
 
 export default function HomeScreen() {
   const router = useRouter();
   const [bucket, setBucket] = useState<Bucket>('day');
-  const { data, error, refresh } = useQuery((db) => load(db, bucket), [bucket]);
+  const [whole, setWhole] = useState(false);
+  const { data, error, refresh } = useQuery((db) => load(db, bucket, whole), [bucket, whole]);
   // Uygulama ertesi gün arka plandan açılırsa "bugün" yenilenmelidir.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => { if (state === 'active') void refresh(); });
@@ -53,22 +73,36 @@ export default function HomeScreen() {
   }, [refresh]);
 
   if (!data) return <Screen topInset>{error ? <ErrorState message={error} onRetry={refresh} /> : <Loading />}</Screen>;
-  const { dashboard, today } = data;
+  const { dashboard, today, stockAlerts, transferable, expired, expiresToday, expiresSoon } = data;
+  const query = data.branchId ? `?branch=${data.branchId}` : '';
   const s = dashboard.today;
   const units = data.stockText.filter((u) => u.quantity > 0);
   const extra = (names: string, count: number) => (count > 3 ? `${names} ve ${formatQty((count - 3) * 1000)} ürün daha` : names);
   const alerts: { key: string; title: string; subtitle: string; icon: IconName; tone: Tone; href: Href }[] = [
-    ...(dashboard.outCount ? [{ key: 'out', title: `${dashboard.outCount} ürün stokta yok`, subtitle: extra(data.outNames, dashboard.outCount), icon: 'close-circle-outline' as const, tone: 'danger' as const, href: '/products?stock=out' as Href }] : []),
+    ...(expired.count ? [{ key: 'expired', title: `${expired.count} partinin tarihi geçti`, subtitle: expired.names, icon: 'alert-circle-outline' as const, tone: 'danger' as const, href: '/expiry?status=expired' as Href }] : []),
+    ...(expiresToday.count ? [{ key: 'today', title: `${expiresToday.count} partinin son günü bugün`, subtitle: expiresToday.names, icon: 'hourglass-outline' as const, tone: 'danger' as const, href: '/expiry?status=today' as Href }] : []),
+    ...(expiresSoon.count ? [{ key: 'soon', title: `${expiresSoon.count} partinin SKT’si yaklaşıyor`, subtitle: expiresSoon.names, icon: 'hourglass-outline' as const, tone: 'warning' as const, href: '/expiry?status=soon' as Href }] : []),
+    ...(stockAlerts.outCount ? [{ key: 'out', title: `${stockAlerts.outCount} ürün stokta yok`, subtitle: extra(data.outNames, stockAlerts.outCount), icon: 'close-circle-outline' as const, tone: 'danger' as const, href: '/products?stock=out' as Href }] : []),
+    ...(transferable.length ? [{ key: 'transfer', title: `${transferable.length} ürün bu şubede bitti`, subtitle: `Başka şubede var: ${extra(transferable.slice(0, 3).join(', '), transferable.length)}`, icon: 'swap-horizontal-outline' as const, tone: 'warning' as const, href: '/transfer/new' as Href }] : []),
     ...(dashboard.criticalCount ? [{ key: 'critical', title: `${dashboard.criticalCount} ürün kritik seviyede`, subtitle: extra(data.criticalNames, dashboard.criticalCount), icon: 'warning-outline' as const, tone: 'warning' as const, href: '/products?stock=critical' as Href }] : []),
     ...(dashboard.unresolvedPos ? [{ key: 'pos', title: `${dashboard.unresolvedPos} POS kaydı çözülmedi`, subtitle: 'Eşleşmeyen kayıtları kontrol edin', icon: 'card-outline' as const, tone: 'warning' as const, href: '/pos' as Href }] : []),
   ];
 
   return (
     <Screen topInset onRefresh={refresh}>
-      <View>
-        <Txt variant="title" accessibilityRole="header" numberOfLines={1}>{data.businessName || 'Ana sayfa'}</Txt>
-        <Txt variant="small">{formatDay(today)}</Txt>
+      <View style={styles.header}>
+        <View style={{ flex: 1 }}>
+          <Txt variant="title" accessibilityRole="header" numberOfLines={1}>{data.businessName || 'Ana sayfa'}</Txt>
+          <Txt variant="small">{formatDay(today)}</Txt>
+        </View>
+        <NotificationBell />
       </View>
+      {data.multi ? (
+        <View style={{ gap: spacing.sm }}>
+          <ActiveBranchBar />
+          <Segmented options={[{ value: 'active', label: 'Etkin şube' }, { value: 'all', label: 'Tüm şubeler' }]} value={whole ? 'all' : 'active'} onChange={(v) => setWhole(v === 'all')} />
+        </View>
+      ) : null}
       {error ? <Notice tone="danger" text={error} /> : null}
 
       {dashboard.productCount === 0 ? (
@@ -89,10 +123,16 @@ export default function HomeScreen() {
       </View>
 
       <StatGrid>
-        <StatCard label="Bugünkü satış" value={formatMoney(s.netSales)} icon="cash-outline" onPress={() => router.push('/reports/daily')} />
-        <StatCard label="Bugünkü tahmini brüt kâr" value={formatMoney(s.grossProfit)} icon="trending-up-outline" tone={s.grossProfit < 0 ? 'danger' : 'success'} onPress={() => router.push('/reports/profit')} />
+        <StatCard label="Bugünkü satış" value={formatMoney(s.netSales)} icon="cash-outline" onPress={() => router.push(`/reports/daily${query}`)} />
+        <StatCard label="Bugünkü tahmini brüt kâr" value={formatMoney(s.grossProfit)} icon="trending-up-outline" tone={s.grossProfit < 0 ? 'danger' : 'success'} onPress={() => router.push(`/reports/profit${query}`)} />
         <StatCard label="Bugünkü alış" value={formatMoney(s.purchaseTotal)} icon="cart-outline" onPress={() => router.push('/purchase')} />
         <StatCard label="Kritik stoktaki ürün" value={formatQty(dashboard.criticalCount * 1000)} icon="warning-outline" tone="warning" onPress={() => router.push('/products?stock=critical')} />
+        {expired.count + expiresToday.count + expiresSoon.count ? (
+          <>
+            <StatCard label="Tarihi geçen parti" value={formatQty(expired.count * 1000)} icon="alert-circle-outline" tone={expired.count ? 'danger' : 'success'} onPress={() => router.push('/expiry?status=expired')} />
+            <StatCard label="SKT’si yaklaşan parti" value={formatQty((expiresToday.count + expiresSoon.count) * 1000)} icon="hourglass-outline" tone="warning" onPress={() => router.push(expiresSoon.count ? '/expiry?status=soon' : '/expiry?status=today')} />
+          </>
+        ) : null}
         <StatCard label="Ürün çeşidi" value={formatQty(dashboard.productCount * 1000)} icon="pricetags-outline" onPress={() => router.push('/products')} />
         <StatCard label={units.length > 1 ? 'Toplam stok (birimler karışık)' : 'Toplam stok'} value={units.length > 1 ? formatQty(dashboard.stockQuantity) : unitTotals(units)}
           hint={units.length > 1 ? unitTotals(units) : undefined} icon="cube-outline" onPress={() => router.push('/stock')} />
@@ -106,7 +146,7 @@ export default function HomeScreen() {
                 {i ? <Divider /> : null}
                 <ListRow title={a.title} subtitle={a.subtitle} icon={a.icon} iconTone={a.tone} chevron onPress={() => router.push(a.href)} />
               </Fragment>
-            )) : <ListRow title="Uyarı yok" subtitle="Stoklar yeterli, POS kayıtları çözülmüş" icon="checkmark-circle-outline" iconTone="success" />}
+            )) : <ListRow title="Uyarı yok" subtitle="Stoklar yeterli, tarihi yaklaşan ürün yok, POS kayıtları çözülmüş" icon="checkmark-circle-outline" iconTone="success" />}
           </Card>
         </Section>
       ) : null}
@@ -119,7 +159,7 @@ export default function HomeScreen() {
         </Card>
       </Section>
 
-      <Section title="Bugünün özeti" action={{ label: 'Gün sonu', onPress: () => router.push('/day-end') }}>
+      <Section title="Bugünün özeti" action={{ label: 'Gün sonu', onPress: () => router.push({ pathname: '/day-end', params: data.branchId ? { branch: data.branchId } : {} }) }}>
         <Card style={{ gap: 0 }}>
           <InfoRow label="Toplam ciro" value={formatMoney(s.netSales)} />
           <InfoRow label="Satılan miktar" value={data.sold} />
@@ -137,6 +177,7 @@ export default function HomeScreen() {
 }
 
 const styles = StyleSheet.create({
+  header: { flexDirection: 'row', alignItems: 'center' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', rowGap: spacing.md },
   action: { width: '25%', alignItems: 'center', gap: 6, paddingHorizontal: 2 },
   actionIcon: { width: 54, height: 54, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },

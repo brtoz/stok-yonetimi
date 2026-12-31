@@ -1,4 +1,4 @@
-import { router, Stack, type Href } from 'expo-router';
+import { router, Stack, useLocalSearchParams, type Href } from 'expo-router';
 import { useState } from 'react';
 import { FlatList, Pressable, StyleSheet, View } from 'react-native';
 
@@ -10,7 +10,7 @@ import { listProducts, type StockFilter } from '@/services/products';
 import { getStockReport } from '@/services/reports';
 import { colors, radius, spacing } from '@/theme';
 import {
-  Chip, ChipRow, EmptyState, ErrorState, Icon, Loading, ProductImage, Screen, SearchBar, StatCard, StatGrid, StockBadge, Txt, useDebounced, useQuery, type IconName,
+  Badge, BranchFilter, Chip, ChipRow, EmptyState, ErrorState, Icon, Loading, ProductImage, Screen, SearchBar, StatCard, StatGrid, StockBadge, Txt, useBranches, useDebounced, useQuery, type IconName,
 } from '@/ui';
 
 const ACTIONS: { label: string; icon: IconName; href: Href }[] = [
@@ -25,11 +25,15 @@ const FILTERS: { value: StockFilter; label: string }[] = [
 ];
 
 export default function StockScreen() {
+  const params = useLocalSearchParams<{ branch?: string }>();
+  const [branch, setBranch] = useState<number | null>(Number(params.branch) || null);
+  const branches = useBranches();
+  const branchId = branches?.multi && branch ? branch : undefined;
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<StockFilter>('all');
   const query = useDebounced(search);
-  const { data: report } = useQuery(getStockReport);
-  const { items, error, refresh, hasMore, loadMore } = usePaged((db, limit) => listProducts(db, { search: query, stock: filter, sort: 'name', limit }), [query, filter]);
+  const { data: report } = useQuery((db) => getStockReport(db, branchId), [branchId]);
+  const { items, error, refresh, hasMore, loadMore } = usePaged((db, limit) => listProducts(db, { search: query, stock: filter, sort: 'name', limit, branchId }), [query, filter, branchId]);
 
   return (
     <Screen scroll={false}>
@@ -46,11 +50,12 @@ export default function StockScreen() {
                 </Pressable>
               ))}
             </View>
+            <BranchFilter value={branch} onChange={setBranch} />
             {report ? (
               <StatGrid>
                 <StatCard label="Stok değeri (maliyet)" value={formatMoney(report.costValue)} icon="cube-outline" />
                 <StatCard label="Stok değeri (satış)" value={formatMoney(report.saleValue)} icon="pricetag-outline" tone="success" />
-                <StatCard label="Kritik seviyede" value={String(report.criticalCount)} icon="alert-circle-outline" tone="warning" onPress={() => setFilter('critical')} />
+                <StatCard label="Kritik seviyede" value={String(report.criticalCount)} icon="alert-circle-outline" tone="warning" hint={branchId ? 'Tüm şubelerin toplamına göre' : undefined} onPress={() => setFilter('critical')} />
                 <StatCard label="Tükendi" value={String(report.outCount)} icon="close-circle-outline" tone="danger" onPress={() => setFilter('out')} />
               </StatGrid>
             ) : null}
@@ -59,16 +64,18 @@ export default function StockScreen() {
           </View>
         }
         renderItem={({ item }) => (
-          <Pressable accessibilityRole="button" accessibilityLabel={`${item.name}, stok ${formatQty(item.stock_quantity, item.unit)}`}
+          <Pressable accessibilityRole="button" accessibilityLabel={`${item.name}, stok ${formatQty(branchId ? item.branch_stock : item.stock_quantity, item.unit)}`}
             onPress={() => router.push({ pathname: '/product/[id]', params: { id: String(item.id) } })} style={({ pressed }) => [styles.row, pressed && { opacity: 0.6 }]}>
             <ProductImage product={item} size={44} />
             <View style={{ flex: 1 }}>
               <Txt variant="strong" numberOfLines={2}>{item.name}</Txt>
+              {branchId && item.stock_quantity !== item.branch_stock ? <Txt variant="small">Toplam {formatQty(item.stock_quantity, item.unit)}</Txt> : null}
               {item.minimum_stock ? <Txt variant="small">En az {formatQty(item.minimum_stock, item.unit)}</Txt> : null}
             </View>
             <View style={{ alignItems: 'flex-end', gap: 4 }}>
-              <Txt variant="strong" style={{ fontVariant: ['tabular-nums'] }}>{formatQty(item.stock_quantity, item.unit)}</Txt>
-              {stockStatus(item.stock_quantity, item.minimum_stock) !== 'ok' ? <StockBadge product={item} /> : null}
+              <Txt variant="strong" style={{ fontVariant: ['tabular-nums'] }}>{formatQty(branchId ? item.branch_stock : item.stock_quantity, item.unit)}</Txt>
+              {branchId && item.branch_stock <= 0 && item.stock_quantity > 0 ? <Badge label="Bu şubede yok" tone="danger" />
+                : stockStatus(item.stock_quantity, item.minimum_stock) !== 'ok' ? <StockBadge product={item} /> : null}
             </View>
           </Pressable>
         )}

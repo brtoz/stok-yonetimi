@@ -17,7 +17,7 @@ const OPTIONS = PAYMENT_METHODS.map((value) => ({ value, label: PAYMENT_LABELS[v
 interface SplitRow { key: number; method: PaymentMethod; amount: string; reference: string }
 export interface PaymentResult { payments: PaymentInput[]; note: string; change: number }
 
-export function PaymentStep({ total, busy, onSubmit }: { total: number; busy: boolean; onSubmit: (result: PaymentResult) => void }) {
+export function PaymentStep({ total, branchName, busy, onSubmit }: { total: number; /** Yalnızca birden çok şube varken */ branchName?: string; busy: boolean; onSubmit: (result: PaymentResult) => void }) {
   const [mode, setMode] = useState<'single' | 'split'>('single');
   const [method, setMethod] = useState<PaymentMethod>('cash');
   const [reference, setReference] = useState('');
@@ -42,7 +42,7 @@ export function PaymentStep({ total, busy, onSubmit }: { total: number; busy: bo
 
   return (
     <Screen footer={<Button title={`Satışı tamamla · ${formatMoney(total)}`} icon="checkmark" loading={busy} disabled={!ready} onPress={() => onSubmit({ payments, note, change })} />}>
-      <View style={styles.total}><Txt color={colors.textMuted}>Ödenecek tutar</Txt><Txt style={styles.totalValue}>{formatMoney(total)}</Txt></View>
+      <View style={styles.total}><Txt color={colors.textMuted}>Ödenecek tutar{branchName ? ` · ${branchName}` : ''}</Txt><Txt style={styles.totalValue}>{formatMoney(total)}</Txt></View>
       <Segmented options={[{ value: 'single', label: 'Tek yöntem' }, { value: 'split', label: 'Bölünmüş ödeme' }]} value={mode} onChange={setMode} />
       {mode === 'single' ? (
         <View style={styles.methods}>

@@ -5,13 +5,16 @@ import type { ReportType } from '@/features/pos/parse';
 import { saveManualReport } from '@/features/pos/service';
 import { isDay, toDay } from '@/lib/dates';
 import { formatMoney, parseMoney } from '@/lib/numbers';
-import { Button, Card, DateField, Field, MoneyField, Notice, Screen, Segmented, toast, useAction } from '@/ui';
+import { BranchField, Button, Card, DateField, Field, MoneyField, Notice, Screen, Segmented, toast, useAction, useBranches } from '@/ui';
 
 const TYPES: { value: ReportType; label: string }[] = [{ value: 'pos', label: 'POS (yalnız kart)' }, { value: 'register', label: 'Kasa (tüm ödemeler)' }];
 
 export default function ManualReportScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ day?: string }>();
+  const params = useLocalSearchParams<{ day?: string; branch?: string }>();
+  const branches = useBranches();
+  const [chosenBranch, setChosenBranch] = useState<number | null>(Number(params.branch) || null);
+  const branchId = chosenBranch ?? branches?.activeId;
   const { busy, run } = useAction();
   const [type, setType] = useState<ReportType>('pos');
   const [day, setDay] = useState(params.day && isDay(params.day) && params.day <= toDay() ? params.day : toDay());
@@ -40,12 +43,12 @@ export default function ManualReportScreen() {
     setTried(true);
     if (!valid || total === null) return;
     const id = await run((db) => saveManualReport(db, {
-      day, type, total, refund: refund ?? 0, count: count ?? 0, notes: form.notes,
+      branchId, day, type, total, refund: refund ?? 0, count: count ?? 0, notes: form.notes,
       ...(hasSplit ? { cash: money(form.cash) ?? 0, card: money(form.card) ?? 0, other: money(form.other) ?? 0 } : {}),
     }));
     if (id === undefined) return;
     toast('Rapor kaydedildi');
-    router.replace(`/pos/${day}`);
+    router.replace(branchId ? `/pos/${day}?branch=${branchId}` : `/pos/${day}`);
   };
 
   return (
@@ -53,6 +56,7 @@ export default function ManualReportScreen() {
       <Stack.Screen options={{ title: 'Raporu elle gir' }} />
       <Segmented options={TYPES} value={type} onChange={setType} />
       <Card style={{ gap: 14 }}>
+        <BranchField label="Raporun şubesi" value={branchId ?? null} onChange={setChosenBranch} />
         <DateField label="Rapor tarihi" value={day} max={toDay()} onChange={setDay} />
         <MoneyField label={type === 'pos' ? 'Kart toplamı' : 'Genel toplam'} required value={form.total} onChangeText={set('total')}
           error={tried || form.total ? errors.total : null} hint="İadeler düşülmüş net tutar" />

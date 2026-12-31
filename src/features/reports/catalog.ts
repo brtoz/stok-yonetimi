@@ -2,7 +2,7 @@ import { periodRange, type DayRange, type Period } from '@/lib/dates';
 import type { Tone } from '@/theme';
 import type { IconName } from '@/ui';
 
-export const REPORT_TYPES = ['daily', 'weekly', 'monthly', 'yearly', 'products', 'categories', 'profit', 'purchases', 'stock', 'returns', 'pos'] as const;
+export const REPORT_TYPES = ['daily', 'weekly', 'monthly', 'yearly', 'products', 'categories', 'profit', 'purchases', 'stock', 'returns', 'pos', 'branches', 'expiry'] as const;
 export type ReportType = (typeof REPORT_TYPES)[number];
 export const isReportType = (value: unknown): value is ReportType => REPORT_TYPES.includes(value as ReportType);
 
@@ -18,11 +18,13 @@ export const REPORTS: Record<ReportType, { title: string; description: string; i
   stock: { title: 'Stok raporu', description: 'Stok değeri ve stok değişimi', icon: 'cube-outline', period: 'month' },
   returns: { title: 'İade raporu', description: 'İadeler, nedenleri ve iptaller', icon: 'return-down-back-outline', tone: 'warning', period: 'month' },
   pos: { title: 'POS eşleştirme raporu', description: 'Uygulama ve POS toplamları, farklar', icon: 'card-outline', period: 'month' },
+  branches: { title: 'Şube karşılaştırma raporu', description: 'Şubelerin cirosu, kârı ve stok değeri yan yana', icon: 'git-compare-outline', period: 'month' },
+  expiry: { title: 'Son kullanma tarihi raporu', description: 'Tarihi geçen ve yaklaşan partiler, risk altındaki maliyet', icon: 'hourglass-outline', tone: 'warning', period: 'day' },
 };
 export const REPORT_GROUPS: { title: string; types: ReportType[] }[] = [
   { title: 'Satış', types: ['daily', 'weekly', 'monthly', 'yearly'] },
-  { title: 'Analiz', types: ['products', 'categories', 'profit'] },
-  { title: 'Alış ve stok', types: ['purchases', 'stock'] },
+  { title: 'Analiz', types: ['products', 'categories', 'profit', 'branches'] },
+  { title: 'Alış ve stok', types: ['purchases', 'stock', 'expiry'] },
   { title: 'Kontrol', types: ['returns', 'pos'] },
 ];
 

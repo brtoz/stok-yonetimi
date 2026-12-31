@@ -9,7 +9,7 @@ import { formatMoney, formatQty, parseQty, qtyToInput } from '@/lib/numbers';
 import { PAYMENT_LABELS, PAYMENT_METHODS, type PaymentMethod } from '@/services/domain';
 import { createReturn, getSale, getSaleItems, getSalePayments, refundShare, type Sale, type SaleItem } from '@/services/sales';
 import { colors, spacing } from '@/theme';
-import { Button, Card, Chip, EmptyState, ErrorState, Field, FieldShell, Loading, Screen, SwitchRow, toast, Txt, useAction, useQuery } from '@/ui';
+import { BranchField, Button, Card, Chip, EmptyState, ErrorState, Field, FieldShell, Loading, Screen, SwitchRow, toast, Txt, useAction, useBranches, useQuery } from '@/ui';
 
 const REASONS = ['Müşteri vazgeçti', 'Hasarlı ürün', 'Yanlış ürün'];
 
@@ -37,6 +37,10 @@ function ReturnForm({ sale, items, defaultMethod }: { sale: Sale; items: SaleIte
   const [damaged, setDamaged] = useState<Record<number, boolean>>({});
   const [reason, setReason] = useState('');
   const [method, setMethod] = useState(defaultMethod);
+  const [chosenBranch, setChosenBranch] = useState<number | null>(null);
+  const branches = useBranches();
+  // Satışın şubesi sonradan kapatıldıysa mal etkin şubeye döner; kapalı şubede stok oluşmaz.
+  const branchId = chosenBranch ?? (branches?.branches.some((b) => b.id === sale.branch_id) ? sale.branch_id : branches?.activeId);
 
   const lines = items.map((item) => {
     const left = item.quantity - item.returned_quantity;
@@ -53,7 +57,7 @@ function ReturnForm({ sale, items, defaultMethod }: { sale: Sale; items: SaleIte
 
   const save = async () => {
     const id = await run((db) => createReturn(db, {
-      saleId: sale.id, reason, refundMethod: method,
+      saleId: sale.id, branchId, reason, refundMethod: method,
       items: selected.map((l) => ({ saleItemId: l.item.id, quantity: l.quantity, restockable: !damaged[l.item.id] })),
     }));
     if (id === undefined) return;
@@ -64,7 +68,7 @@ function ReturnForm({ sale, items, defaultMethod }: { sale: Sale; items: SaleIte
     <Screen footer={
       <>
         <View style={styles.row}><Txt variant="strong" style={styles.flex}>İade tutarı</Txt><Txt style={styles.total}>{formatMoney(total)}</Txt></View>
-        <Button title="İadeyi kaydet" icon="checkmark" loading={busy} disabled={selected.length === 0 || lines.some((l) => l.error)} onPress={() => void save()} />
+        <Button title="İadeyi kaydet" icon="checkmark" loading={busy} disabled={!branches || selected.length === 0 || lines.some((l) => l.error)} onPress={() => void save()} />
       </>
     }>
       <View style={styles.row}>
@@ -87,6 +91,12 @@ function ReturnForm({ sale, items, defaultMethod }: { sale: Sale; items: SaleIte
           ) : null}
         </Card>
       ))}
+      {branches?.multi ? (
+        <View style={styles.branch}>
+          <BranchField label="İadenin alındığı şube" value={branchId ?? null} onChange={setChosenBranch} />
+          <Txt variant="small">Ürünler bu şubenin stokuna döner, ödenen para da bu şubeden düşülür.{branchId !== sale.branch_id ? ` Satış ${sale.branch_name} şubesinde yapılmıştı.` : ''}</Txt>
+        </View>
+      ) : null}
       <FieldShell label="İade yöntemi">
         <View style={styles.chips}>{PAYMENT_METHODS.map((m) => <Chip key={m} label={PAYMENT_LABELS[m]} selected={method === m} onPress={() => setMethod(m)} />)}</View>
       </FieldShell>
@@ -99,6 +109,7 @@ function ReturnForm({ sale, items, defaultMethod }: { sale: Sale; items: SaleIte
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   row: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  branch: { gap: 6 },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   total: { fontSize: 24, fontWeight: '700', color: colors.text, fontVariant: ['tabular-nums'] },
 });

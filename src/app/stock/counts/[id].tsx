@@ -7,10 +7,11 @@ import { getStockCount } from '@/features/stock/queries';
 import { formatDateTime } from '@/lib/dates';
 import { getStockCountItems } from '@/services/stock';
 import { spacing } from '@/theme';
-import { Card, EmptyState, ErrorState, InfoRow, Loading, Screen, Segmented, Txt, useQuery } from '@/ui';
+import { Card, EmptyState, ErrorState, InfoRow, Loading, Screen, Segmented, Txt, useBranches, useQuery } from '@/ui';
 
 export default function CountDetailScreen() {
   const id = Number(useLocalSearchParams<{ id: string }>().id);
+  const multi = useBranches()?.multi;
   const [filter, setFilter] = useState<'all' | 'diff'>('all');
   const { data, error, refresh } = useQuery(async (db) => ({ count: await getStockCount(db, id), items: await getStockCountItems(db, id) }), [id]);
   const title = <Stack.Screen options={{ title: 'Sayım ayrıntısı' }} />;
@@ -26,6 +27,7 @@ export default function CountDetailScreen() {
           <View style={{ gap: spacing.md, paddingBottom: spacing.xs }}>
             <Card>
               <InfoRow label="Tarih" value={formatDateTime(count.created_at)} />
+              {multi ? <InfoRow label="Şube" value={count.branch_name} /> : null}
               <InfoRow label="Sayılan ürün" value={String(items.length)} />
               <InfoRow label="Farklı çıkan" value={String(differing.length)} />
               {count.note ? <InfoRow label="Not" value={count.note} /> : null}

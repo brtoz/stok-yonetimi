@@ -13,7 +13,8 @@ const ICONS: Record<MovementType, string> = {
   waste: 'trash-outline', transfer_in: 'enter-outline', transfer_out: 'exit-outline',
 };
 
-export function MovementRow({ movement: m, showProduct, onPress }: { movement: StockMovement; showProduct: boolean; onPress?: () => void }) {
+/** `showBranch`: birden çok şube varken hareketin şubesi ve o şubede kalan yazılır. */
+export function MovementRow({ movement: m, showProduct, showBranch, onPress }: { movement: StockMovement; showProduct: boolean; showBranch?: boolean; onPress?: () => void }) {
   const incoming = m.quantity > 0;
   const tone = toneColors[incoming ? 'success' : m.movement_type === 'waste' || m.movement_type === 'count_shortage' ? 'danger' : 'neutral'];
   const label = MOVEMENT_LABELS[m.movement_type];
@@ -24,12 +25,12 @@ export function MovementRow({ movement: m, showProduct, onPress }: { movement: S
       <View style={[styles.icon, { backgroundColor: tone.bg }]}><Icon name={ICONS[m.movement_type]} size={20} color={tone.fg} /></View>
       <View style={{ flex: 1 }}>
         <Txt variant="strong" numberOfLines={1}>{showProduct ? m.product_name : label}</Txt>
-        <Txt variant="small">{showProduct ? `${label} · ` : ''}{formatDateTime(m.created_at)}</Txt>
+        <Txt variant="small">{showProduct ? `${label} · ` : ''}{formatDateTime(m.created_at)}{showBranch ? ` · ${m.branch_name}` : ''}</Txt>
         {m.description ? <Txt variant="small" numberOfLines={2}>{m.description}</Txt> : null}
       </View>
       <View style={{ alignItems: 'flex-end' }}>
         <Txt variant="strong" color={tone.fg} style={styles.number}>{quantity}</Txt>
-        <Txt variant="small" style={styles.number}>Kalan {formatQty(m.stock_after)}</Txt>
+        <Txt variant="small" style={styles.number}>Kalan {formatQty(showBranch ? m.branch_stock_after : m.stock_after)}</Txt>
       </View>
     </Pressable>
   );

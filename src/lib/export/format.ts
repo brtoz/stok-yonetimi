@@ -22,6 +22,7 @@ export const metaRows = (doc: ExportDoc): [string, string][] => [
   ['Rapor', doc.title],
   ...(doc.businessName ? [['İşletme', doc.businessName] as [string, string]] : []),
   ['Dönem', doc.range],
+  ...(doc.branch ? [['Şube', doc.branch] as [string, string]] : []),
   ['Oluşturulma', formatDateTime(doc.createdAt)],
   ['Saat dilimi', doc.timeZone],
   ['Hesap yöntemi', doc.methodNote],

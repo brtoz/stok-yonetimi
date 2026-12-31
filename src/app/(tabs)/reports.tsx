@@ -3,12 +3,14 @@ import { Fragment } from 'react';
 
 import { REPORT_GROUPS, REPORTS } from '@/features/reports/catalog';
 import { spacing } from '@/theme';
-import { Card, Divider, ListRow, Screen, Section, Txt } from '@/ui';
+import { Card, Divider, ListRow, Screen, Section, Txt, useBranches } from '@/ui';
 
 const cardStyle = { gap: 0, paddingVertical: spacing.xs } as const;
 
 export default function ReportsTab() {
   const router = useRouter();
+  const multi = useBranches()?.multi;
+  const groups = REPORT_GROUPS.map((g) => ({ ...g, types: g.types.filter((type) => multi || type !== 'branches') }));
   return (
     <Screen topInset>
       <Txt variant="title" accessibilityRole="header">Raporlar</Txt>
@@ -19,7 +21,12 @@ export default function ReportsTab() {
           <ListRow title="Gün sonu arşivi" subtitle="Daha önce alınan raporlar" icon="archive-outline" chevron onPress={() => router.push('/day-end/archive')} />
         </Card>
       </Section>
-      {REPORT_GROUPS.map((group) => (
+      <Section title="Gelişmiş analizler">
+        <Card style={cardStyle}>
+          <ListRow title="Analizler" subtitle="Dönem karşılaştırması, sipariş önerisi, hareketsiz stok, kayıplar" icon="analytics-outline" chevron onPress={() => router.push('/analysis')} />
+        </Card>
+      </Section>
+      {groups.map((group) => (
         <Section key={group.title} title={group.title}>
           <Card style={cardStyle}>
             {group.types.map((type, i) => (

@@ -9,16 +9,18 @@ import { formatMoney, formatQty } from '@/lib/numbers';
 import { listPurchases, PAYMENT_STATE_LABELS, paymentState, summarizePurchases, type Purchase } from '@/services/purchases';
 import { getSupplier, listSuppliers } from '@/services/suppliers';
 import { colors, spacing } from '@/theme';
-import { Badge, Card, EmptyState, ErrorState, initialRange, Loading, RangePicker, Screen, SelectField, Txt, useQuery } from '@/ui';
+import { Badge, BranchFilter, Card, EmptyState, ErrorState, initialRange, Loading, RangePicker, Screen, SelectField, Txt, useBranches, useQuery } from '@/ui';
 
 const PAGE = 50;
 
 export default function PurchaseHistory() {
-  const params = useLocalSearchParams<{ supplierId?: string }>();
+  const params = useLocalSearchParams<{ supplierId?: string; branch?: string }>();
+  const [branchId, setBranchId] = useState<number | null>(Number(params.branch) || null);
+  const multi = useBranches()?.multi;
   const [supplierId, setSupplierId] = useState<number | null>(params.supplierId ? Number(params.supplierId) : null);
   const [range, setRange] = useState(() => initialRange(params.supplierId ? 'year' : 'month'));
   const [limit, setLimit] = useState(PAGE);
-  const filter = { range: range.range, supplierId: supplierId ?? undefined };
+  const filter = { range: range.range, supplierId: supplierId ?? undefined, branchId: branchId ?? undefined };
   const { data, error, loading, refresh } = useQuery(async (db) => {
     const purchases = await listPurchases(db, { ...filter, limit });
     const lines = await listPurchaseLines(db, purchases.map((p) => p.id));
@@ -35,6 +37,7 @@ export default function PurchaseHistory() {
     <View style={styles.header}>
       <SelectField value={supplierId} searchable placeholder="Tedarikçi" options={[{ value: null, label: 'Tüm tedarikçiler' }, ...(suppliers.data ?? []).map((s) => ({ value: s.id, label: s.name }))]} onChange={setSupplierId} />
       <RangePicker value={range} onChange={setRange} />
+      <BranchFilter value={branchId} onChange={setBranchId} />
       {data && data.summary.count > 0 ? (
         <View style={styles.row}>
           <Txt variant="small" style={styles.flex}>{data.summary.count} alış{data.summary.unpaid > 0 ? ` · Kalan borç ${formatMoney(data.summary.unpaid)}` : ''}</Txt>
@@ -47,7 +50,7 @@ export default function PurchaseHistory() {
     <Screen scroll={false}>
       <Stack.Screen options={{ title: 'Alış geçmişi' }} />
       <FlatList data={data?.purchases ?? []} keyExtractor={(p) => String(p.id)} contentContainerStyle={styles.list} ListHeaderComponent={header}
-        renderItem={({ item }) => <PurchaseRow purchase={item} lines={data?.lines.filter((l) => l.purchase_id === item.id) ?? []} />}
+        renderItem={({ item }) => <PurchaseRow purchase={item} showBranch={!!multi} lines={data?.lines.filter((l) => l.purchase_id === item.id) ?? []} />}
         ListEmptyComponent={error && !data ? <ErrorState message={error} onRetry={() => void refresh()} /> : loading ? <Loading />
           : <EmptyState icon="bag-outline" title="Alış bulunamadı" message="Bu aralıkta kayıtlı alış yok." action={{ label: 'Yeni alış', onPress: () => router.push(supplierId ? { pathname: '/purchase/new', params: { supplierId } } : '/purchase/new') }} />}
         ListFooterComponent={data ? <ListEnd shown={data.purchases.length} total={data.summary.count} onMore={() => setLimit(limit + PAGE)} /> : undefined} />
@@ -55,7 +58,7 @@ export default function PurchaseHistory() {
   );
 }
 
-function PurchaseRow({ purchase, lines }: { purchase: Purchase; lines: PurchaseLineRow[] }) {
+function PurchaseRow({ purchase, showBranch, lines }: { purchase: Purchase; showBranch: boolean; lines: PurchaseLineRow[] }) {
   const state = paymentState(purchase);
   const cancelled = purchase.status === 'cancelled';
   return (
@@ -65,7 +68,7 @@ function PurchaseRow({ purchase, lines }: { purchase: Purchase; lines: PurchaseL
         <Txt variant="strong" style={cancelled && styles.struck}>{formatMoney(purchase.total_amount)}</Txt>
       </View>
       <View style={styles.row}>
-        <Txt variant="small" style={styles.flex}>{formatDay(purchase.purchase_day)}{purchase.invoice_number ? ` · Fatura ${purchase.invoice_number}` : ''}</Txt>
+        <Txt variant="small" style={styles.flex}>{formatDay(purchase.purchase_day)}{showBranch ? ` · ${purchase.branch_name}` : ''}{purchase.invoice_number ? ` · Fatura ${purchase.invoice_number}` : ''}</Txt>
         <Badge label={cancelled ? 'İptal edildi' : PAYMENT_STATE_LABELS[state]} tone={cancelled ? 'neutral' : PAYMENT_TONES[state]} />
       </View>
       {lines.slice(0, 3).map((l, i) => <Txt key={i} variant="small" color={colors.text} numberOfLines={1}>{l.product_name} · {formatQty(l.quantity, l.unit)} × {formatMoney(l.unit_price)}</Txt>)}

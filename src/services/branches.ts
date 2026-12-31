@@ -105,7 +105,7 @@ export function transferStock(db: Db, input: TransferInput): Promise<number> {
         throw new AppError(`${before.name}: ${from.name} şubesinde yetersiz stok (mevcut ${formatQty(before.q, before.unit)}).`, 'insufficient_stock', { productId: item.productId, stock: before.q });
       }
       const out = await applyMovement(tx, { ...base, branchId: input.fromBranchId, type: 'transfer_out', quantity: -item.quantity });
-      await applyMovement(tx, { ...base, branchId: input.toBranchId, type: 'transfer_in', quantity: item.quantity, unitCostX100: out.unitCostX100, pieces: out.pieces });
+      await applyMovement(tx, { ...base, branchId: input.toBranchId, type: 'transfer_in', quantity: item.quantity, unitCostX100: out.unitCostX100, costTotal: out.costTotal, pieces: out.pieces });
       // Yuvarlama ve ara adımlar ortalamayı kaydırmasın
       await tx.run('UPDATE products SET avg_cost_x100 = ? WHERE id = ?', [before!.avg_cost_x100, item.productId]);
       await tx.run('INSERT INTO stock_transfer_items (transfer_id, product_id, quantity, cost_total) VALUES (?,?,?,?)', [id, item.productId, item.quantity, out.costTotal]);
@@ -130,7 +130,9 @@ const TRANSFER = `SELECT t.*, f.name AS from_name, g.name AS to_name,
     (SELECT COUNT(*) FROM stock_transfer_items i WHERE i.transfer_id = t.id) AS item_count,
     (SELECT COALESCE(SUM(cost_total),0) FROM stock_transfer_items i WHERE i.transfer_id = t.id) AS cost_total
   FROM stock_transfers t JOIN branches f ON f.id = t.from_branch_id JOIN branches g ON g.id = t.to_branch_id`;
-export const listTransfers = (db: Db, limit = 100, offset = 0) => db.all<Transfer>(`${TRANSFER} ORDER BY t.id DESC LIMIT ? OFFSET ?`, [limit, offset]);
+/** `branchId`: bu şubeden çıkan veya bu şubeye gelen transferler */
+export const listTransfers = (db: Db, limit = 100, offset = 0, branchId?: number) =>
+  db.all<Transfer>(`${TRANSFER} WHERE ?1 IS NULL OR t.from_branch_id = ?1 OR t.to_branch_id = ?1 ORDER BY t.id DESC LIMIT ?2 OFFSET ?3`, [branchId ?? null, limit, offset]);
 export const getTransfer = (db: Db, id: number) => db.get<Transfer>(`${TRANSFER} WHERE t.id = ?`, [id]);
 export const getTransferItems = (db: Db, id: number) =>
   db.all<{ id: number; product_id: number; product_name: string; unit: string; quantity: number; cost_total: number }>(

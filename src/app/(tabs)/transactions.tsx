@@ -1,11 +1,12 @@
 import { router, type Href } from 'expo-router';
 import { StyleSheet, View } from 'react-native';
 
+import { ActiveBranchBar } from '@/features/branches/ActiveBranchBar';
 import { whenLabel } from '@/features/transactions/parts';
 import { listRecentOperations, type Operation, type OperationKind } from '@/features/transactions/queries';
 import { formatMoney, formatQty } from '@/lib/numbers';
 import { colors, radius, spacing, toneColors, type Tone } from '@/theme';
-import { Button, Card, EmptyState, ErrorState, Icon, ListRow, Loading, Screen, Section, Txt, useQuery, type IconName } from '@/ui';
+import { Button, Card, EmptyState, ErrorState, Icon, ListRow, Loading, Screen, Section, Txt, useBranches, useQuery, type IconName } from '@/ui';
 
 const RECENT = 15;
 const ACTIONS: { label: string; icon: IconName; tone: Tone; href: Href }[] = [
@@ -20,6 +21,8 @@ const HISTORY: { label: string; icon: IconName; href: Href }[] = [
   { label: 'Stok hareketleri', icon: 'swap-vertical-outline', href: '/stock/movements' },
   { label: 'Sayım geçmişi', icon: 'clipboard-outline', href: '/stock/counts' },
 ];
+const TRANSFER_ACTION: (typeof ACTIONS)[number] = { label: 'Şubeler arası transfer', icon: 'swap-horizontal-outline', tone: 'primary', href: '/transfer/new' };
+const TRANSFER_HISTORY: (typeof HISTORY)[number] = { label: 'Transferler', icon: 'swap-horizontal-outline', href: '/transfer' };
 const KINDS: Record<OperationKind, { label: string; icon: IconName; tone: Tone; href: (id: number) => Href }> = {
   sale: { label: 'Satış', icon: 'cart-outline', tone: 'primary', href: (id) => `/sale/${id}` },
   sale_cancel: { label: 'Satış iptali', icon: 'close-circle-outline', tone: 'danger', href: (id) => `/sale/${id}` },
@@ -28,21 +31,24 @@ const KINDS: Record<OperationKind, { label: string; icon: IconName; tone: Tone; 
   purchase_cancel: { label: 'Alış iptali', icon: 'close-circle-outline', tone: 'danger', href: (id) => `/purchase/${id}` },
   stock: { label: 'Stok düzeltme', icon: 'swap-vertical-outline', tone: 'neutral', href: (id) => `/stock/movements?productId=${id}` },
   count: { label: 'Stok sayımı', icon: 'clipboard-outline', tone: 'neutral', href: (id) => `/stock/counts/${id}` },
+  transfer: { label: 'Transfer', icon: 'swap-horizontal-outline', tone: 'primary', href: (id) => `/transfer/${id}` },
 };
 const valueOf = (o: Operation) =>
-  o.kind === 'count' ? `${o.amount} ürün` : o.kind === 'stock' ? `${o.amount > 0 ? '+' : ''}${formatQty(o.amount, o.unit ?? undefined)}` : formatMoney(o.amount);
+  o.kind === 'count' || o.kind === 'transfer' ? `${o.amount} ürün` : o.kind === 'stock' ? `${o.amount > 0 ? '+' : ''}${formatQty(o.amount, o.unit ?? undefined)}` : formatMoney(o.amount);
 
 export default function Transactions() {
   const { data, error, refresh } = useQuery((db) => listRecentOperations(db, RECENT));
+  const multi = useBranches()?.multi;
   return (
     <Screen topInset>
       <Txt variant="title" accessibilityRole="header">İşlemler</Txt>
+      <ActiveBranchBar />
       <View style={styles.row}>
         <Button title="Satış yap" icon="cart" onPress={() => router.push('/sale/new')} style={styles.main} />
         <Button kind="secondary" title="Alış yap" icon="bag-add" onPress={() => router.push('/purchase/new')} style={styles.main} />
       </View>
       <View style={styles.grid}>
-        {ACTIONS.map((a) => (
+        {(multi ? [...ACTIONS, TRANSFER_ACTION] : ACTIONS).map((a) => (
           <Card key={a.label} style={styles.action} onPress={() => router.push(a.href)} accessibilityLabel={a.label}>
             <View style={[styles.icon, { backgroundColor: toneColors[a.tone].bg }]}><Icon name={a.icon} color={toneColors[a.tone].fg} /></View>
             <Txt variant="strong" style={styles.flex}>{a.label}</Txt>
@@ -50,7 +56,7 @@ export default function Transactions() {
         ))}
       </View>
       <Section title="Geçmiş">
-        <Card style={styles.list}>{HISTORY.map((h) => <ListRow key={h.label} icon={h.icon} title={h.label} chevron onPress={() => router.push(h.href)} />)}</Card>
+        <Card style={styles.list}>{(multi ? [...HISTORY, TRANSFER_HISTORY] : HISTORY).map((h) => <ListRow key={h.label} icon={h.icon} title={h.label} chevron onPress={() => router.push(h.href)} />)}</Card>
       </Section>
       <Section title="Son işlemler">
         <Card style={styles.list}>
@@ -58,7 +64,7 @@ export default function Transactions() {
             : data.length === 0 ? <EmptyState icon="swap-horizontal-outline" title="Henüz işlem yok" message="Satış, alış ve stok kayıtları burada görünür." />
               : data.map((o, i) => {
                 const kind = KINDS[o.kind];
-                return <ListRow key={`${o.kind}-${o.ref_id}-${o.at}-${i}`} icon={kind.icon} iconTone={kind.tone} title={kind.label} subtitle={[whenLabel(o.at), o.detail].filter(Boolean).join(' · ')} value={valueOf(o)} onPress={() => router.push(kind.href(o.ref_id))} />;
+                return <ListRow key={`${o.kind}-${o.ref_id}-${o.at}-${i}`} icon={kind.icon} iconTone={kind.tone} title={kind.label} subtitle={[whenLabel(o.at), multi && o.branch, o.detail].filter(Boolean).join(' · ')} value={valueOf(o)} onPress={() => router.push(kind.href(o.ref_id))} />;
               })}
         </Card>
         {data?.length === RECENT ? <Txt variant="small" color={colors.textMuted} style={styles.note}>Son {RECENT} işlem gösteriliyor; tamamı için geçmiş listelerini açın.</Txt> : null}

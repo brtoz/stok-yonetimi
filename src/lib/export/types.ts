@@ -19,6 +19,8 @@ export interface ExportDoc {
   businessName: string;
   /** Kapsanan dönem: "31 Aralık 2026" */
   range: string;
+  /** Yalnızca birden fazla şube varken: şube adı ya da "Tüm şubeler" */
+  branch?: string;
   createdAt: number;
   timeZone: string;
   methodNote: string;

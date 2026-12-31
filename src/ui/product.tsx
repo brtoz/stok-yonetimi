@@ -44,20 +44,22 @@ export function ProductRow({ product, onPress, price = 'sale' }: { product: Prod
 }
 
 /** Ada/barkoda göre arayıp ürün seçtiren panel; barkod da taranabilir. */
-export function ProductPicker({ visible, onClose, onSelect, price, keepOpen, onCreate }: {
+export function ProductPicker({ visible, onClose, onSelect, price, keepOpen, onCreate, branchId }: {
   visible: boolean; onClose: () => void; onSelect: (product: Product) => void; price?: 'sale' | 'purchase'; keepOpen?: boolean;
   /** Kayıtlı olmayan barkod taranınca / sonuç yoksa yeni ürün önerilir. */
   onCreate?: (barcode?: string) => void;
+  /** Stoku gösterilecek şube; verilmezse etkin şube */
+  branchId?: number;
 }) {
   const [search, setSearch] = useState('');
   const [scanning, setScanning] = useState(false);
   const query = useDebounced(search);
-  const { data } = useQuery((db) => (visible ? listProducts(db, { search: query, limit: 50 }) : Promise.resolve([])), [query, visible]);
+  const { data } = useQuery((db) => (visible ? listProducts(db, { search: query, limit: 50, branchId }) : Promise.resolve([])), [query, visible, branchId]);
   const select = (product: Product) => { onSelect(product); if (!keepOpen) { setSearch(''); onClose(); } };
   const onScan = async (code: string) => {
     setScanning(false);
     try {
-      const product = await findByBarcode(getDb(), code);
+      const product = await findByBarcode(getDb(), code, branchId);
       if (product?.is_active) select(product);
       else if (product) toast(`${product.name} pasif durumda.`, 'danger');
       else if (onCreate) { onClose(); onCreate(code); } else { setSearch(code); toast('Bu barkod kayıtlı değil.', 'danger'); }

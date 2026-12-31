@@ -2,19 +2,21 @@ import type { Db } from '@/db/types';
 import { addDays, formatDay, formatDayShort, formatRange, fromDay, monthName, startOfWeek, timeZoneLabel, toDay, type DayRange } from '@/lib/dates';
 import { costTotal, formatMoney, formatPercent, formatQty, lineTotal } from '@/lib/numbers';
 import { searchKey } from '@/lib/text';
+import { countUndatedBatches, dayCount, listDatedBatches, type CostedBatch } from '@/services/analysis';
+import { EXPIRY_LABELS, type ExpiryStatus } from '@/services/batches';
 import { MOVEMENT_LABELS, PAYMENT_LABELS, PAYMENT_METHODS, STOCK_STATUS_LABELS, stockStatus } from '@/services/domain';
 import { effectivePrice, listProducts } from '@/services/products';
 import { listPurchases, PAYMENT_STATE_LABELS, paymentState } from '@/services/purchases';
 import {
   getCategorySales, getProductSales, getSalesSeries, getSalesSummary, getStockReport, getStockSeries,
-  type Bucket, type CategorySalesRow, type ProductSalesRow, type SalesSummary,
+  type Bucket, type CategorySalesRow, type ProductSalesRow, type SalesSummary, type Scope,
 } from '@/services/reports';
 import { listReturns } from '@/services/sales';
 import { getSettings, methodNote } from '@/services/settings';
 
 import { reportTitle, type ReportType } from './catalog';
 import {
-  getCancelledSales, getGroupSales, getMovementTotals, getNetOfVat, getPosDays, getPurchasedProducts, getStockByUnit, unitTotals,
+  getBranchComparison, getBranchLabel, getCancelledSales, getGroupSales, getMovementTotals, getNetOfVat, getPosDays, getPurchasedProducts, getStockByUnit, unitTotals, type BranchRow,
 } from './queries';
 import { sumOf, table, type ReportChart, type ReportResult, type ReportStat, type ReportTable } from './types';
 
@@ -23,7 +25,6 @@ export type ProductOrder = 'revenue' | 'best' | 'worst';
 export const fileName = (title: string, range: DayRange) =>
   `${searchKey(title).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${range.from}${range.to === range.from ? '' : `_${range.to}`}`;
 
-const dayCount = (range: DayRange) => Math.round((fromDay(range.to).getTime() - fromDay(range.from).getTime()) / 864e5) + 1;
 const bucketFor = (range: DayRange): Bucket => (dayCount(range) <= 31 ? 'day' : dayCount(range) <= 120 ? 'week' : 'month');
 const BUCKET_TITLES: Record<Bucket, string> = { day: 'Günlük', week: 'Haftalık', month: 'Aylık' };
 /** Dilimin aralıkla kesişen günleri: haftalık dökümde ilk ve son hafta eksik olabilir. */
@@ -101,23 +102,36 @@ export const categoryChart = (categories: CategorySalesRow[]): ReportChart[] =>
 
 const NO_SALES = { title: 'Bu dönemde satış yok', message: 'Başka bir dönem seçin ya da yeni bir satış kaydedin.' };
 
-export async function loadReport(db: Db, type: ReportType, range: DayRange, order: ProductOrder): Promise<ReportResult> {
+export interface ReportInput {
+  stats: ReportStat[]; tables: ReportTable[]; charts: ReportChart[]; empty?: ReportResult['empty']; notes?: string[]; range?: string; title?: string;
+}
+/** Bütün raporların ortak başlık bilgisi: işletme, şube, dönem, saat dilimi, yöntem. */
+export async function reportBuilder(db: Db, title: string, range: Scope): Promise<(input: ReportInput) => ReportResult> {
   const settings = await getSettings(db);
+  const branch = await getBranchLabel(db, range.branchId);
   const createdAt = Date.now();
-  const title = reportTitle(type, range);
-  const build = (input: {
-    stats: ReportStat[]; tables: ReportTable[]; charts: ReportChart[]; empty?: ReportResult['empty']; notes?: string[]; range?: string; title?: string;
-  }): ReportResult => ({
+  return (input) => ({
     charts: input.charts,
     empty: input.empty,
     doc: {
-      title: input.title ?? title, businessName: settings.businessName, range: input.range ?? formatRange(range), createdAt, timeZone: timeZoneLabel(fromDay(range.from).getTime()),
-      methodNote: methodNote(settings), notes: input.notes ?? [], stats: input.stats, tables: input.tables, fileName: fileName(input.title ?? title, range),
+      title: input.title ?? title, businessName: settings.businessName, branch, range: input.range ?? formatRange(range), createdAt, timeZone: timeZoneLabel(fromDay(range.from).getTime()),
+      methodNote: methodNote(settings), notes: input.notes ?? [], stats: input.stats, tables: input.tables,
+      fileName: fileName(`${input.title ?? title}${range.branchId && branch ? ` ${branch}` : ''}`, range),
     },
   });
+}
+
+export async function loadReport(db: Db, type: ReportType, range: Scope, order: ProductOrder): Promise<ReportResult> {
+  const settings = await getSettings(db);
+  const title = reportTitle(type, range);
+  const build = await reportBuilder(db, title, range);
+  const { branchId } = range;
+  const multi = (await getBranchLabel(db)) !== undefined;
+  /** Bütün şubeler birlikteyken satırın hangi şubeye ait olduğu da yazılır. */
+  const byBranch = multi && !branchId;
   const bucket = bucketFor(range);
   // Henüz gelmemiş günler grafikte ve dökümde sıfır satış gibi görünmesin.
-  const elapsed: DayRange = { from: range.from, to: range.to > toDay() && range.from <= toDay() ? toDay() : range.to };
+  const elapsed: Scope = { ...range, to: range.to > toDay() && range.from <= toDay() ? toDay() : range.to };
 
   switch (type) {
     case 'daily': case 'weekly': case 'monthly': case 'yearly': {
@@ -126,7 +140,7 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
       const categories = await getCategorySales(db, range);
       const single = range.from === range.to;
       // Tek günün grafiği tek çubuk olurdu; önceki günlerle birlikte gösterilir.
-      const chartRange = single ? { from: addDays(range.to, -6), to: range.to } : elapsed;
+      const chartRange: Scope = single ? { ...range, from: addDays(range.to, -6) } : elapsed;
       const series = await getSalesSeries(db, chartRange, bucket);
       const items = series.map((p) => ({ ...p, name: bucketName(p.key, bucket, range) }));
       return build({
@@ -202,7 +216,7 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
     }
 
     case 'purchases': {
-      const purchases = await listPurchases(db, { range, limit: -1 });
+      const purchases = await listPurchases(db, { range, branchId, limit: -1 });
       const valid = purchases.filter((p) => p.status === 'completed');
       const products = await getPurchasedProducts(db, range);
       const suppliers = new Map<string, { key: string; label: string; value: number }>();
@@ -232,6 +246,7 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
             columns: [
               { label: 'Tarih', type: 'day', get: (p) => p.purchase_day, total: 'Toplam' },
               { label: 'Tedarikçi', type: 'text', get: (p) => p.supplier_name },
+              ...(byBranch ? [{ label: 'Şube', type: 'text' as const, get: (p: (typeof purchases)[number]) => p.branch_name }] : []),
               { label: 'Fatura no', type: 'text', get: (p) => p.invoice_number },
               { label: 'Ürünler', type: 'text', get: (p) => p.item_names },
               { label: 'Ödeme yöntemi', type: 'text', get: (p) => PAYMENT_LABELS[p.payment_method] },
@@ -242,7 +257,7 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
             note: purchases.length > valid.length ? 'Toplam satırına iptal edilen alışlar dahil değildir.' : undefined,
             view: (p) => ({
               key: String(p.id), title: p.supplier_name ?? p.item_names, href: `/purchase/${p.id}`, value: formatMoney(p.total_amount),
-              subtitle: [formatDayShort(p.purchase_day), p.invoice_number, p.status === 'cancelled' ? 'İptal edildi' : PAYMENT_STATE_LABELS[paymentState(p)]].filter(Boolean).join(' · '),
+              subtitle: [formatDayShort(p.purchase_day), byBranch && p.branch_name, p.invoice_number, p.status === 'cancelled' ? 'İptal edildi' : PAYMENT_STATE_LABELS[paymentState(p)]].filter(Boolean).join(' · '),
               tone: p.status === 'cancelled' ? 'neutral' : undefined,
             }),
           }),
@@ -263,24 +278,30 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
     }
 
     case 'stock': {
-      const report = await getStockReport(db);
-      const products = await listProducts(db, { limit: -1 });
+      const report = await getStockReport(db, branchId);
+      const listed = await listProducts(db, { branchId, limit: -1 });
+      const quantity = (p: (typeof listed)[number]) => (branchId ? p.branch_stock : p.stock_quantity);
+      // Şubede hiç bulunmayan ürün o şubenin listesini doldurmasın.
+      const products = branchId ? listed.filter((p) => quantity(p) !== 0) : listed;
+      const status = (p: (typeof listed)[number]) => STOCK_STATUS_LABELS[quantity(p) <= 0 ? 'out' : stockStatus(p.stock_quantity, p.minimum_stock)];
       const series = await getStockSeries(db, elapsed, bucket);
       const movements = await getMovementTotals(db, range);
-      const cost = (p: (typeof products)[number]) => costTotal(Math.max(0, p.stock_quantity), p.avg_cost_x100);
-      const sale = (p: (typeof products)[number]) => lineTotal(Math.max(0, p.stock_quantity), effectivePrice(p));
+      const cost = (p: (typeof products)[number]) => costTotal(Math.max(0, quantity(p)), p.avg_cost_x100);
+      const sale = (p: (typeof products)[number]) => lineTotal(Math.max(0, quantity(p)), effectivePrice(p));
       return build({
         range: `Stok: rapor anındaki durum · Hareketler: ${formatRange(range)}`,
         stats: [
           { label: 'Stokun maliyet değeri', type: 'money', value: report.costValue, icon: 'cube-outline' },
           { label: 'Stokun satış değeri', type: 'money', value: report.saleValue, icon: 'pricetag-outline', tone: 'success' },
-          { label: 'Ürün çeşidi', type: 'int', value: report.productCount },
-          { label: 'Stok miktarı', type: 'text', value: unitTotals(await getStockByUnit(db)) },
-          { label: 'Kritik stokta', type: 'int', value: report.criticalCount },
-          { label: 'Tükenen', type: 'int', value: report.outCount },
+          { label: branchId ? 'Şubede bulunan ürün çeşidi' : 'Ürün çeşidi', type: 'int', value: branchId ? report.productCount - report.outCount : report.productCount },
+          { label: 'Stok miktarı', type: 'text', value: unitTotals(await getStockByUnit(db, branchId)) },
+          { label: branchId ? 'Kritik stokta (işletme geneli)' : 'Kritik stokta', type: 'int', value: report.criticalCount },
+          ...(branchId ? [] : [{ label: 'Tükenen', type: 'int' as const, value: report.outCount }]),
         ],
-        empty: products.length ? undefined : { title: 'Henüz ürün yok', message: 'Ürün ekledikçe stok raporu burada oluşur.' },
-        notes: ['Maliyet değeri güncel ortalama maliyetle, satış değeri geçerli satış fiyatıyla hesaplanır. Satır değerleri kuruşa yuvarlandığı için toplamdan birkaç kuruş sapabilir.'],
+        empty: listed.length ? undefined : { title: 'Henüz ürün yok', message: 'Ürün ekledikçe stok raporu burada oluşur.' },
+        notes: ['Maliyet değeri güncel ortalama maliyetle, satış değeri geçerli satış fiyatıyla hesaplanır. Satır değerleri kuruşa yuvarlandığı için toplamdan birkaç kuruş sapabilir.',
+          ...(!multi ? [] : branchId ? ['Minimum stok işletmenin toplamı için tanımlıdır; kritik durumu bütün şubelerin toplam stokuna göre belirlenir.']
+            : ['Şubeler arası transferler işletmenin stokunu değiştirmediği için hareketlere katılmaz.'])],
         charts: [{ kind: 'trend', type: 'bar', title: 'Stok değişimi (maliyet değeri)', label: 'Çıkan', secondary: 'Giren', points: series.map((p) => ({ key: p.key, label: p.label, value: p.outgoing, secondary: p.incoming })) }],
         tables: [
           table({
@@ -302,17 +323,18 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
               { label: 'Ürün', type: 'text', get: (p) => p.name, total: 'Toplam' },
               { label: 'Barkod', type: 'text', get: (p) => p.barcode },
               { label: 'Kategori', type: 'text', get: (p) => p.category_name },
-              { label: 'Stok', type: 'qty', get: (p) => p.stock_quantity },
+              { label: 'Stok', type: 'qty', get: quantity },
               { label: 'Minimum', type: 'qty', get: (p) => p.minimum_stock },
               { label: 'Birim', type: 'text', get: (p) => p.unit },
-              { label: 'Durum', type: 'text', get: (p) => STOCK_STATUS_LABELS[stockStatus(p.stock_quantity, p.minimum_stock)] },
+              { label: 'Durum', type: 'text', get: status },
               { label: 'Maliyet değeri', type: 'money', get: cost, total: report.costValue },
               { label: 'Satış değeri', type: 'money', get: sale, total: report.saleValue },
             ],
             view: (p) => ({
               key: String(p.id), title: p.name, href: `/product/${p.id}`, value: formatMoney(cost(p)),
-              subtitle: `${formatQty(p.stock_quantity, p.unit)} · ${STOCK_STATUS_LABELS[stockStatus(p.stock_quantity, p.minimum_stock)]}`,
+              subtitle: `${formatQty(quantity(p), p.unit)} · ${status(p)}`,
             }),
+            emptyText: 'Bu şubede stok yok.',
           }),
         ],
       });
@@ -373,6 +395,12 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
       const reported = days.filter((d) => d.pos !== null);
       const app = sumOf(reported, (d) => d.app);
       const pos = sumOf(reported, (d) => d.pos ?? 0);
+      // Grafikte gün tek noktadır; şubelerin satırları toplanır.
+      const points = new Map<string, { app: number; pos: number }>();
+      for (const d of [...reported].reverse()) {
+        const point = points.get(d.day) ?? { app: 0, pos: 0 };
+        points.set(d.day, { app: point.app + d.app, pos: point.pos + (d.pos ?? 0) });
+      }
       return build({
         stats: [
           { label: 'POS toplamı', type: 'money', value: reported.length ? pos : null, icon: 'card-outline' },
@@ -380,16 +408,17 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
           { label: 'Genel fark (POS − uygulama)', type: 'money', value: reported.length ? pos - app : null },
           { label: 'Eşleşen işlem', type: 'int', value: sumOf(days, (d) => d.matched) },
           { label: 'Çözülmemiş kayıt', type: 'int', value: sumOf(days, (d) => d.open) },
-          { label: 'POS raporu olmayan gün', type: 'int', value: days.length - reported.length },
+          { label: byBranch ? 'POS raporu olmayan gün (şube bazında)' : 'POS raporu olmayan gün', type: 'int', value: days.length - reported.length },
         ],
         empty: days.length ? undefined : { title: 'Karşılaştırılacak kayıt yok', message: 'Bu dönemde POS raporu ya da kartlı satış bulunmuyor.' },
-        notes: ['Yalnız kart içeren POS raporları kart tahsilatıyla, kasa raporları bütün tahsilatla karşılaştırılır. Toplamlara yalnızca raporu olan günler katılır.'],
-        charts: reported.length ? [{ kind: 'trend', type: 'bar', title: 'Uygulama ve POS', label: 'Uygulama', secondary: 'POS', points: [...reported].reverse().map((d) => ({ key: d.day, label: `${d.day.slice(8)}.${d.day.slice(5, 7)}`, value: d.app, secondary: d.pos ?? 0 })) }] : [],
+        notes: ['Yalnız kart içeren POS raporları kart tahsilatıyla, kasa raporları bütün tahsilatla karşılaştırılır. Toplamlara yalnızca raporu olan günler katılır.', ...(byBranch ? ['Her şubenin POS raporu yalnızca o şubenin satışlarıyla karşılaştırılır.'] : [])],
+        charts: reported.length ? [{ kind: 'trend', type: 'bar', title: 'Uygulama ve POS', label: 'Uygulama', secondary: 'POS', points: [...points].map(([day, p]) => ({ key: day, label: `${day.slice(8)}.${day.slice(5, 7)}`, value: p.app, secondary: p.pos })) }] : [],
         tables: [table({
           title: 'Günlere göre',
           items: days,
           columns: [
             { label: 'Gün', type: 'day', get: (d) => d.day, total: 'Toplam' },
+            ...(byBranch ? [{ label: 'Şube', type: 'text' as const, get: (d: (typeof days)[number]) => d.branchName }] : []),
             { label: 'Kapsam', type: 'text', get: (d) => (d.pos === null ? 'POS raporu yok' : d.coversAll ? 'Tüm ödemeler' : 'Yalnız kart') },
             { label: 'Uygulama', type: 'money', get: (d) => d.app, total: app },
             { label: 'POS', type: 'money', get: (d) => d.pos, total: pos },
@@ -399,7 +428,7 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
           ],
           note: reported.length < days.length ? 'Toplam satırına POS raporu olmayan günlerin tutarı dahil değildir.' : undefined,
           view: (d) => ({
-            key: d.day, title: formatDay(d.day), href: `/pos/${d.day}`,
+            key: `${d.day}|${d.branchId}`, title: `${formatDay(d.day)}${byBranch ? ` · ${d.branchName}` : ''}`, href: `/pos/${d.day}?branch=${d.branchId}`,
             subtitle: d.pos === null ? `POS raporu yok · Kart ${formatMoney(d.app)}` : `Uygulama ${formatMoney(d.app)} · POS ${formatMoney(d.pos)}${d.open ? ` · ${d.open} çözülmemiş` : ''}`,
             value: d.difference === null ? undefined : d.difference === 0 ? 'Fark yok' : formatMoney(d.difference), tone: d.difference ? 'danger' : undefined,
           }),
@@ -408,7 +437,7 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
     }
 
     case 'returns': {
-      const returns = await listReturns(db, { range });
+      const returns = await listReturns(db, { range, branchId });
       const cancelled = await getCancelledSales(db, range);
       const total = sumOf(returns, (r) => r.amount);
       const reasons = new Map<string, number>();
@@ -437,12 +466,12 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
               { label: 'Tutar', type: 'money', get: (r) => r.amount, total },
               { label: 'İade yöntemi', type: 'text', get: (r) => PAYMENT_LABELS[r.refund_method] },
               { label: 'Neden', type: 'text', get: (r) => r.reason },
-              { label: 'Ürün durumu', type: 'text', get: (r) => (r.restockable ? 'Stoğa döndü' : 'Satılamaz') },
+              { label: 'Ürün durumu', type: 'text', get: (r) => (r.restockable ? 'Stoka döndü' : 'Satılamaz') },
             ],
             emptyText: 'Bu dönemde iade yok.',
             view: (r) => ({
               key: `${r.return_id}-${r.product_name}-${r.quantity}-${r.amount}`, title: r.product_name, href: `/sale/${r.sale_id}`, value: formatMoney(r.amount),
-              subtitle: [formatDayShort(r.return_day), formatQty(r.quantity, r.unit), r.restockable ? 'Stoğa döndü' : 'Satılamaz', r.reason].filter(Boolean).join(' · '),
+              subtitle: [formatDayShort(r.return_day), formatQty(r.quantity, r.unit), r.restockable ? 'Stoka döndü' : 'Satılamaz', r.reason].filter(Boolean).join(' · '),
             }),
           }),
           table({
@@ -461,8 +490,91 @@ export async function loadReport(db: Db, type: ReportType, range: DayRange, orde
         ],
       });
     }
+
+    case 'branches': {
+      const rows = await getBranchComparison(db, range);
+      const share = (pick: (b: BranchRow) => number) => rows.map((b) => ({ key: String(b.id), label: b.name, value: pick(b) }));
+      const total = (pick: (b: BranchRow) => number) => sumOf(rows, pick);
+      return build({
+        stats: [
+          { label: 'Net ciro', type: 'money', value: total((b) => b.revenue), icon: 'cash-outline' },
+          { label: 'Brüt kâr', type: 'money', value: total((b) => b.profit), icon: 'trending-up-outline', tone: total((b) => b.profit) < 0 ? 'danger' : 'success' },
+          { label: 'Satış işlemi', type: 'int', value: total((b) => b.sales), icon: 'receipt-outline' },
+          { label: 'Stokun maliyet değeri', type: 'money', value: total((b) => b.costValue), icon: 'cube-outline' },
+        ],
+        empty: rows.length > 1 ? undefined : { title: 'Karşılaştırılacak şube yok', message: 'İkinci bir şube veya depo eklediğinizde burada yan yana görünür.' },
+        notes: ['Ciro, kâr ve satış seçilen döneme; stok değeri rapor anına aittir. İade, yapıldığı şubeye yazılır.'],
+        charts: [
+          { kind: 'share', title: 'Net ciro', items: share((b) => b.revenue) },
+          { kind: 'share', title: 'Stokun maliyet değeri', items: share((b) => b.costValue) },
+        ],
+        tables: [table({
+          title: 'Şubelere göre',
+          items: rows,
+          columns: [
+            { label: 'Şube', type: 'text', get: (b) => b.name, total: 'Toplam' },
+            { label: 'Net satış', type: 'money', get: (b) => b.revenue, total: total((b) => b.revenue) },
+            { label: 'Brüt kâr', type: 'money', get: (b) => b.profit, total: total((b) => b.profit) },
+            { label: 'Kâr marjı', type: 'percent', get: (b) => b.margin },
+            { label: 'Satış işlemi', type: 'int', get: (b) => b.sales, total: total((b) => b.sales) },
+            { label: 'Stok maliyet değeri', type: 'money', get: (b) => b.costValue, total: total((b) => b.costValue) },
+            { label: 'Stok satış değeri', type: 'money', get: (b) => b.saleValue, total: total((b) => b.saleValue) },
+          ],
+          view: (b) => ({
+            key: String(b.id), title: b.name, value: formatMoney(b.revenue), href: `/branch/${b.id}`,
+            subtitle: `Kâr ${formatMoney(b.profit)} · Marj ${formatPercent(b.margin)}\n${formatQty(b.sales * 1000)} satış · Stok ${formatMoney(b.costValue)}`,
+          }),
+        })],
+      });
+    }
+
+    case 'expiry': {
+      const batches = await listDatedBatches(db, branchId);
+      const undated = await countUndatedBatches(db, branchId);
+      const groups = EXPIRY_ORDER.map((status) => {
+        const items = batches.filter((b) => b.status === status);
+        return { status, items, cost: sumOf(items, (b) => b.cost) };
+      }).filter((g) => g.items.length);
+      const cost = (status: ExpiryStatus) => groups.find((g) => g.status === status)?.cost ?? 0;
+      const remaining = (days: number) => (days < 0 ? `${-days} gün geçti` : days === 0 ? 'Bugün' : `${days} gün kaldı`);
+      return build({
+        range: `Rapor anındaki durum: ${formatDay(toDay())}`,
+        stats: [
+          { label: 'Tarihi geçen stok (maliyet)', type: 'money', value: cost('expired'), icon: 'alert-circle-outline', tone: 'danger' },
+          { label: 'Bugün dolan ve yaklaşan (maliyet)', type: 'money', value: cost('today') + cost('soon'), icon: 'time-outline', tone: 'warning' },
+          { label: 'SKT girilmiş parti', type: 'int', value: batches.length },
+          { label: 'SKT takipli, tarihi girilmemiş parti', type: 'int', value: undated },
+        ],
+        empty: batches.length || undated ? undefined : { title: 'SKT girilmiş stok yok', message: 'Alış veya stok girişinde son kullanma tarihi yazdığınız partiler burada listelenir.' },
+        notes: [
+          'Tarihi geçmiş: son kullanma günü dün veya daha önce. Yaklaşan: ürünün, yoksa ayarların uyarı süresi içinde dolacak.',
+          settings.costMethod === 'fifo' ? 'Maliyet, partinin alış maliyetidir.' : 'Maliyet, ürünün güncel ortalama maliyetidir.',
+        ],
+        charts: groups.length ? [{ kind: 'share', title: 'Duruma göre maliyet', items: groups.map((g) => ({ key: g.status, label: `${EXPIRY_LABELS[g.status]} (${g.items.length} parti)`, value: g.cost, color: EXPIRY_COLORS[g.status] })) }] : [],
+        tables: groups.map((g) => table({
+          title: EXPIRY_LABELS[g.status],
+          items: g.items,
+          columns: [
+            { label: 'Ürün', type: 'text', get: (b) => b.product_name, total: 'Toplam' },
+            { label: 'Parti no', type: 'text', get: (b) => b.batch_number },
+            { label: 'SKT', type: 'day', get: (b) => b.expiry_date },
+            { label: 'Kalan gün', type: 'int', get: (b) => b.days },
+            ...(byBranch ? [{ label: 'Şube', type: 'text' as const, get: (b: CostedBatch) => b.branch_name }] : []),
+            { label: 'Miktar', type: 'qty', get: (b) => b.remaining },
+            { label: 'Birim', type: 'text', get: (b) => b.unit },
+            { label: 'Maliyet', type: 'money', get: (b) => b.cost, total: g.cost },
+          ],
+          view: (b) => ({
+            key: String(b.id), title: b.product_name, value: formatMoney(b.cost), href: `/product/${b.product_id}`, tone: g.status === 'expired' ? 'danger' : undefined,
+            subtitle: [`${formatDayShort(b.expiry_date!)} · ${remaining(b.days)}`, [formatQty(b.remaining, b.unit), b.batch_number && `Parti no ${b.batch_number}`, byBranch && b.branch_name].filter(Boolean).join(' · ')].join('\n'),
+          }),
+        })),
+      });
+    }
   }
 }
+const EXPIRY_ORDER: ExpiryStatus[] = ['expired', 'today', 'soon', 'ok'];
+const EXPIRY_COLORS: Record<ExpiryStatus, string> = { expired: '#DC2626', today: '#E58A16', soon: '#F2B45C', ok: '#16A34A' };
 
 /** Ana sayfa grafiği: son 7 gün, 8 hafta ya da 12 ay */
 export function trendRange(bucket: Bucket, today: string): DayRange {

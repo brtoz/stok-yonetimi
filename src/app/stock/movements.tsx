@@ -11,7 +11,7 @@ import type { MovementType } from '@/services/domain';
 import { getProduct } from '@/services/products';
 import { listMovements, type StockMovement } from '@/services/stock';
 import { spacing } from '@/theme';
-import { Chip, ChipRow, EmptyState, ErrorState, Loading, RangePicker, Screen, Txt, useAction, useQuery, type RangeValue } from '@/ui';
+import { BranchFilter, Chip, ChipRow, EmptyState, ErrorState, Loading, RangePicker, Screen, Txt, useAction, useBranches, useQuery, type RangeValue } from '@/ui';
 
 const GROUPS: { key: string; label: string; types?: MovementType[] }[] = [
   { key: 'all', label: 'Tümü' },
@@ -24,7 +24,9 @@ const GROUPS: { key: string; label: string; types?: MovementType[] }[] = [
 ];
 
 export default function MovementsScreen() {
-  const params = useLocalSearchParams<{ productId?: string }>();
+  const params = useLocalSearchParams<{ productId?: string; branch?: string }>();
+  const [branch, setBranch] = useState<number | null>(Number(params.branch) || null);
+  const multi = useBranches()?.multi;
   const productId = Number(params.productId) || undefined;
   const [group, setGroup] = useState('all');
   const [range, setRange] = useState<RangeValue | null>(null);
@@ -32,14 +34,14 @@ export default function MovementsScreen() {
   const { data: product } = useQuery((db) => (productId ? getProduct(db, productId) : Promise.resolve(null)), [productId]);
   const filter: DayRange | undefined = range?.range;
   const { items, error, refresh, hasMore, loadMore } = usePaged(
-    (db, limit) => listMovements(db, { productId, types: GROUPS.find((g) => g.key === group)?.types, range: filter, limit }),
-    [productId, group, filter?.from, filter?.to],
+    (db, limit) => listMovements(db, { productId, branchId: branch ?? undefined, types: GROUPS.find((g) => g.key === group)?.types, range: filter, limit }),
+    [productId, branch, group, filter?.from, filter?.to],
   );
   const open = async (movement: StockMovement) => {
     const href = await run((db) => movementSource(db, movement));
     if (href) router.push(href);
   };
-  const filtered = group !== 'all' || !!range;
+  const filtered = group !== 'all' || !!range || branch !== null;
 
   return (
     <Screen scroll={false}>
@@ -51,16 +53,17 @@ export default function MovementsScreen() {
             {product ? <Txt variant="heading">{product.name}</Txt> : null}
             <ChipRow>
               <Chip icon="calendar-outline" label={range ? 'Tarihi kaldır' : 'Tarih seç'} selected={!!range} onPress={() => setRange(range ? null : { period: 'month', range: periodRange('month') })} />
-              {GROUPS.map((g) => <Chip key={g.key} label={g.label} selected={g.key === group} onPress={() => setGroup(g.key)} />)}
+              {GROUPS.filter((g) => multi || g.key !== 'transfer').map((g) => <Chip key={g.key} label={g.label} selected={g.key === group} onPress={() => setGroup(g.key)} />)}
             </ChipRow>
+            <BranchFilter value={branch} onChange={setBranch} />
             {range ? <RangePicker value={range} onChange={setRange} /> : null}
           </View>
         }
-        renderItem={({ item }) => <MovementRow movement={item} showProduct={!productId} onPress={hasSource(item) ? () => void open(item) : undefined} />}
+        renderItem={({ item }) => <MovementRow movement={item} showProduct={!productId} showBranch={multi} onPress={hasSource(item) ? () => void open(item) : undefined} />}
         ListEmptyComponent={items ? (
           <EmptyState icon="swap-vertical-outline" title={filtered ? 'Uygun hareket yok' : 'Henüz stok hareketi yok'}
-            message={filtered ? 'Türü veya tarihi değiştirip tekrar bakın.' : 'Alış, satış ve sayımlar burada listelenir.'}
-            action={filtered ? { label: 'Filtreyi temizle', onPress: () => { setGroup('all'); setRange(null); } } : undefined} />
+            message={filtered ? 'Süzgeçleri değiştirip tekrar bakın.' : 'Alış, satış ve sayımlar burada listelenir.'}
+            action={filtered ? { label: 'Filtreyi temizle', onPress: () => { setGroup('all'); setRange(null); setBranch(null); } } : undefined} />
         ) : error ? <ErrorState message={error} onRetry={refresh} /> : <Loading />}
         ListFooterComponent={<ListFooter hasMore={hasMore} />} />
     </Screen>

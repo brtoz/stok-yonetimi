@@ -13,10 +13,12 @@ const Cell = ({ label, value, old }: { label: string; value: string; old?: strin
   </View>
 );
 
-export function ProductCard({ product: p, onPress }: { product: Product; onPress: () => void }) {
+/** `byBranch`: liste bir şubeye süzülmüşse toplam yerine o şubenin stoku yazılır. */
+export function ProductCard({ product: p, byBranch, onPress }: { product: Product; byBranch?: boolean; onPress: () => void }) {
+  const stock = byBranch ? p.branch_stock : p.stock_quantity;
   const category = p.category_name ? `${p.category_name}${p.group_name ? ` › ${p.group_name}` : ''}` : 'Kategorisiz';
   return (
-    <Card onPress={onPress} accessibilityLabel={`${p.name}, stok ${formatQty(p.stock_quantity, p.unit)}`} style={styles.card}>
+    <Card onPress={onPress} accessibilityLabel={`${p.name}, stok ${formatQty(stock, p.unit)}`} style={styles.card}>
       <View style={styles.top}>
         <ProductImage product={p} size={60} />
         <View style={styles.flex}>
@@ -25,14 +27,14 @@ export function ProductCard({ product: p, onPress }: { product: Product; onPress
           <Txt variant="small" numberOfLines={1}>{category}</Txt>
         </View>
         <View style={styles.badges}>
-          <StockBadge product={p} />
+          {byBranch && p.branch_stock <= 0 && p.stock_quantity > 0 ? <Badge label="Bu şubede yok" tone="danger" /> : <StockBadge product={p} />}
           {p.is_active ? null : <Badge label="Pasif" />}
         </View>
       </View>
       <View style={styles.cells}>
         <Cell label="Alış" value={formatMoney(p.purchase_price)} />
         <Cell label="Satış" value={formatMoney(p.discount_price ?? p.sale_price)} old={p.discount_price !== null ? formatMoney(p.sale_price) : undefined} />
-        <Cell label="Stok" value={formatQty(p.stock_quantity, p.unit)} />
+        <Cell label="Stok" value={formatQty(stock, p.unit)} />
         <Cell label="Minimum" value={p.minimum_stock ? formatQty(p.minimum_stock, p.unit) : '—'} />
       </View>
     </Card>

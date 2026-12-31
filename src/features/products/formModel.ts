@@ -1,5 +1,6 @@
 import type { Db } from '@/db/types';
 import { normalizeBarcode } from '@/lib/barcode';
+import { parseDayText } from '@/lib/dates';
 import { moneyToInput, parseMoney, parseQty, QTY, qtyToInput, unitProfit } from '@/lib/numbers';
 import { isFractional, type Unit } from '@/services/domain';
 import { effectivePrice, type Product, type ProductInput } from '@/services/products';
@@ -26,6 +27,12 @@ export interface ProductForm {
   minimum: string;
   maximum: string;
   location: string;
+  trackExpiry: boolean;
+  /** Boş: ayarlardaki genel süre */
+  alertDays: string;
+  /** Yalnızca yeni üründe */
+  initialExpiry: string;
+  initialBatch: string;
 }
 export type FormErrors = Partial<Record<keyof ProductForm, string>>;
 
@@ -36,6 +43,7 @@ export const vatToInput = (basisPoints: number) => vatLabel(basisPoints).slice(1
 export const emptyForm = (settings: Settings, barcode?: string): ProductForm => ({
   image: null, name: '', barcodes: [barcode ? normalizeBarcode(barcode) : ''], brand: '', description: '', categoryId: null, groupId: null,
   unit: 'adet', purchase: '', sale: '', discount: '', vat: vatToInput(settings.defaultVatRate), initial: '', minimum: '', maximum: '', location: '',
+  trackExpiry: false, alertDays: '', initialExpiry: '', initialBatch: '',
 });
 
 export const formFromProduct = (p: Product, barcodes: string[]): ProductForm => ({
@@ -43,7 +51,11 @@ export const formFromProduct = (p: Product, barcodes: string[]): ProductForm => 
   categoryId: p.category_id, groupId: p.group_id, unit: p.unit,
   purchase: moneyToInput(p.purchase_price), sale: moneyToInput(p.sale_price), discount: moneyToInput(p.discount_price),
   vat: vatToInput(p.vat_rate), initial: '', minimum: p.minimum_stock ? qtyToInput(p.minimum_stock) : '', maximum: qtyToInput(p.maximum_stock), location: p.location ?? '',
+  trackExpiry: !!p.track_expiry, alertDays: p.expiry_alert_days === null ? '' : String(p.expiry_alert_days), initialExpiry: '', initialBatch: '',
 });
+
+/** Başlangıç stokunun SKT ve parti numarası sorulur mu? */
+export const asksInitialExpiry = (form: ProductForm): boolean => form.trackExpiry && (parseQty(form.initial) ?? 0) > 0;
 
 export function readForm(form: ProductForm): { input: ProductInput; errors: FormErrors } {
   const errors: FormErrors = {};
@@ -75,12 +87,21 @@ export function readForm(form: ProductForm): { input: ProductInput; errors: Form
   const maximum = quantity('maximum');
   if (maximum !== null && !errors.maximum && maximum < (minimum ?? 0)) errors.maximum = 'Minimum stoktan küçük olamaz.';
 
+  const alertText = form.trackExpiry ? form.alertDays.trim() : '';
+  if (alertText && !/^\d{1,3}$/.test(alertText)) errors.alertDays = '0 ile 999 arasında bir gün sayısı girin.';
+  // Alanlar yalnızca bu durumda görünür; gizliyken kalan metin kayda geçmez.
+  const dated = asksInitialExpiry(form);
+  const initialExpiry = dated ? parseDayText(form.initialExpiry) : null;
+  if (dated && form.initialExpiry.trim() && !initialExpiry) errors.initialExpiry = 'Tarihi gün.ay.yıl olarak yazın.';
+
   return {
     errors,
     input: {
       name: form.name, barcodes: form.barcodes, description: form.description, brand: form.brand, imagePath: form.image,
       categoryId: form.categoryId, groupId: form.groupId, unit: form.unit, purchasePrice: purchase ?? 0, salePrice: sale ?? 0, discountPrice: discount,
       vatRate: vat ?? 0, minimumStock: minimum ?? 0, maximumStock: maximum, location: form.location, initialStock: initial ?? 0,
+      trackExpiry: form.trackExpiry, expiryAlertDays: alertText && !errors.alertDays ? Number(alertText) : null,
+      initialExpiry, initialBatchNumber: dated ? form.initialBatch : null,
     },
   };
 }
@@ -102,11 +123,12 @@ export function costBasis(product: Pick<Product, 'stock_quantity' | 'avg_cost_x1
   return { unitCost: purchasePrice, label: 'alış fiyatı' };
 }
 
-/** FIFO yönteminde ilk tüketilecek partinin birim maliyeti */
+/** FIFO yönteminde ilk tüketilecek partinin birim maliyeti; satış etkin şubeden yapıldığı için önce onun partilerine bakılır. */
 export const getFifoCost = async (db: Db, productId: number): Promise<number | null> =>
   (await db.get<{ cost: number }>(
     `SELECT b.unit_cost_x100 AS cost FROM product_batches b LEFT JOIN stock_movements m ON m.id = b.movement_id
-      WHERE b.product_id = ? AND b.remaining > 0 ORDER BY ${BATCH_ORDER} LIMIT 1`, [productId]))?.cost ?? null;
+      WHERE b.product_id = ? AND b.remaining > 0
+      ORDER BY b.branch_id = COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'activeBranchId'), 1) DESC, ${BATCH_ORDER} LIMIT 1`, [productId]))?.cost ?? null;
 
 /** Raporlarla aynı KDV esasına göre birim kâr ve marj; indirim varsa indirimli fiyattan. */
 export function priceProfit(price: { sale: number; discount: number | null; vatRate: number }, unitCost: number, profitVat: Settings['profitVat']) {

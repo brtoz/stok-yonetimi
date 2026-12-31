@@ -3,16 +3,17 @@ import { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { PAYMENT_TONES } from '@/features/transactions/parts';
-import { formatDateTime, formatDay } from '@/lib/dates';
+import { formatDateTime, formatDay, formatDayShort } from '@/lib/dates';
 import { formatMoney, formatQty, moneyToInput, parseMoney } from '@/lib/numbers';
 import { PAYMENT_LABELS } from '@/services/domain';
 import { cancelPurchase, getPurchase, getPurchaseItems, PAYMENT_STATE_LABELS, paymentState, payPurchase } from '@/services/purchases';
 import { colors, spacing } from '@/theme';
-import { Badge, Button, Card, confirm, Divider, EmptyState, ErrorState, InfoRow, ListRow, Loading, MoneyField, Notice, Screen, Section, Sheet, toast, Txt, useAction, useQuery } from '@/ui';
+import { Badge, Button, Card, confirm, Divider, EmptyState, ErrorState, InfoRow, ListRow, Loading, MoneyField, Notice, Screen, Section, Sheet, toast, Txt, useAction, useBranches, useQuery } from '@/ui';
 
 export default function PurchaseDetail() {
   const id = Number(useLocalSearchParams<{ id: string }>().id);
   const { busy, run } = useAction();
+  const multi = useBranches()?.multi;
   const [payText, setPayText] = useState<string | null>(null);
   const { data, error, refresh } = useQuery(async (db) => ({ purchase: await getPurchase(db, id), items: await getPurchaseItems(db, id) }), [id]);
   const title = <Stack.Screen options={{ title: 'Alış detayı' }} />;
@@ -37,7 +38,7 @@ export default function PurchaseDetail() {
   const cancel = async () => {
     const yes = await confirm({
       title: 'Alış iptal edilsin mi?', confirmLabel: 'İptal et', destructive: true,
-      message: `Alınan ürünler stoktan düşülür ve varsa önceki alışın fiyatına dönülür. Kayıt geçmişte kalır.${purchase.paid_amount > 0 ? ` Ödenen ${formatMoney(purchase.paid_amount)} için tedarikçiyle ayrıca hesaplaşın.` : ''}`,
+      message: `Alınan ürünler ${multi ? `${purchase.branch_name} stokundan` : 'stoktan'} düşülür ve varsa önceki alışın fiyatına dönülür. Kayıt geçmişte kalır.${purchase.paid_amount > 0 ? ` Ödenen ${formatMoney(purchase.paid_amount)} için tedarikçiyle ayrıca hesaplaşın.` : ''}`,
     });
     if (!yes) return;
     if (await run(async (db) => { await cancelPurchase(db, id); return true; })) toast('Alış iptal edildi, stok düşüldü.');
@@ -52,7 +53,7 @@ export default function PurchaseDetail() {
       {title}
       <Card>
         <View style={styles.head}>
-          <View style={styles.flex}><Txt variant="strong">Alış #{purchase.id}</Txt><Txt variant="small">{formatDay(purchase.purchase_day)}</Txt></View>
+          <View style={styles.flex}><Txt variant="strong">Alış #{purchase.id}</Txt><Txt variant="small">{formatDay(purchase.purchase_day)}{multi ? ` · ${purchase.branch_name}` : ''}</Txt></View>
           <Badge label={cancelled ? 'İptal edildi' : PAYMENT_STATE_LABELS[state]} tone={cancelled ? 'danger' : PAYMENT_TONES[state]} />
         </View>
         <Txt style={styles.amount}>{formatMoney(purchase.total_amount)}</Txt>
@@ -60,7 +61,7 @@ export default function PurchaseDetail() {
       {cancelled ? <Notice tone="danger" icon="close-circle-outline" text={`${formatDateTime(purchase.cancelled_at!)} tarihinde iptal edildi; ürünler stoktan düşüldü.`} /> : null}
       <Section title="Ürünler">
         <Card>
-          {items.map((i) => <ListRow key={i.id} title={i.product_name} subtitle={`${formatQty(i.quantity, i.unit)} × ${formatMoney(i.unit_price)}`} value={formatMoney(i.total_price)} onPress={() => router.push(`/product/${i.product_id}`)} />)}
+          {items.map((i) => <ListRow key={i.id} title={i.product_name} subtitle={[`${formatQty(i.quantity, i.unit)} × ${formatMoney(i.unit_price)}`, i.expiry_date && `SKT ${formatDayShort(i.expiry_date)}`, i.batch_number && `Parti no ${i.batch_number}`].filter(Boolean).join(' · ')} value={formatMoney(i.total_price)} onPress={() => router.push(`/product/${i.product_id}`)} />)}
           <Divider />
           <InfoRow label="Toplam" value={formatMoney(purchase.total_amount)} strong />
         </Card>

@@ -2,9 +2,12 @@ import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
+import { BatchesSection } from '@/features/batches/BatchesSection';
 import { costBasis, getFifoCost, priceProfit, vatLabel } from '@/features/products/formModel';
 import { formatDateTime, formatDay } from '@/lib/dates';
 import { formatMoney, formatPercent, formatQty } from '@/lib/numbers';
+import { listBatches, type Batch } from '@/services/batches';
+import { getStockByBranch } from '@/services/branches';
 import { MOVEMENT_LABELS } from '@/services/domain';
 import { effectivePrice, getBarcodes, getProduct, getProductStats, listPriceHistory, setProductActive, type PriceHistoryRow, type Product, type ProductStats } from '@/services/products';
 import { getSettings, type Settings } from '@/services/settings';
@@ -12,7 +15,7 @@ import { listMovements, type StockMovement } from '@/services/stock';
 import { colors, spacing } from '@/theme';
 import {
   Badge, Button, Card, confirm, Divider, EmptyState, ErrorState, IconButton, InfoRow, ListRow, Loading, Notice, ProductImage, Screen, Section, StockBadge,
-  toast, Txt, useAction, useQuery,
+  toast, Txt, useAction, useBranches, useQuery,
 } from '@/ui';
 
 const RECENT = 5;
@@ -27,6 +30,7 @@ export default function ProductScreen() {
     return {
       product, barcodes: await getBarcodes(db, id), stats: await getProductStats(db, id), history: await listPriceHistory(db, id),
       movements: await listMovements(db, { productId: id, limit: RECENT }), settings: await getSettings(db), fifoCost: await getFifoCost(db, id),
+      batches: await listBatches(db, id), stocks: await getStockByBranch(db, id),
     };
   }, [id]);
   return (
@@ -42,17 +46,24 @@ export default function ProductScreen() {
   );
 }
 
-function Detail({ product: p, barcodes, stats, history, movements, settings, fifoCost }: {
+function Detail({ product: p, barcodes, stats, history, movements, settings, fifoCost, batches, stocks }: {
   product: Product; barcodes: string[]; stats: ProductStats; history: PriceHistoryRow[]; movements: StockMovement[]; settings: Settings; fifoCost: number | null;
+  batches: Batch[]; stocks: Awaited<ReturnType<typeof getStockByBranch>>;
 }) {
   const router = useRouter();
   const { busy, run } = useAction();
+  const multi = useBranches()?.multi ?? false;
   const [allPrices, setAllPrices] = useState(false);
   const basis = costBasis(p, p.purchase_price, settings.costMethod, fifoCost);
   const { profit, margin } = priceProfit({ sale: p.sale_price, discount: p.discount_price, vatRate: p.vat_rate }, basis.unitCost, settings.profitVat);
   const qty = (value: number) => formatQty(value, p.unit);
   const day = (value: string | null) => (value ? formatDay(value) : '—');
   const productId = String(p.id);
+  /** Transferin açıklaması iki şubeyi de yazar; diğerlerinde şube adı eklenir. */
+  const movementNote = (m: StockMovement) => {
+    const note = [multi && m.reference_type !== 'transfer' ? m.branch_name : null, m.description].filter(Boolean).join(' · ');
+    return `${formatDateTime(m.created_at)} · Kalan ${qty(multi ? m.branch_stock_after : m.stock_after)}${note ? `\n${note}` : ''}`;
+  };
 
   const setActive = async (active: boolean) => {
     if (!active && !(await confirm({
@@ -87,12 +98,14 @@ function Detail({ product: p, barcodes, stats, history, movements, settings, fif
           <Button title="Sat" icon="cart-outline" onPress={() => router.push({ pathname: '/sale/new', params: { productId } })} style={styles.action} />
           <Button title="Alış" kind="secondary" icon="download-outline" onPress={() => router.push({ pathname: '/purchase/new', params: { productId } })} style={styles.action} />
           <Button title="Stok düzelt" kind="secondary" onPress={() => router.push({ pathname: '/stock/adjust', params: { type: 'manual_in', productId } })} style={styles.action} />
+          {multi ? <Button title="Transfer" icon="swap-horizontal" kind="secondary" onPress={() => router.push({ pathname: '/transfer/new', params: { productId } })} style={styles.action} /> : null}
         </View>
       ) : null}
 
       <Section title="Stok">
         <Card style={styles.rows}>
-          <InfoRow label="Mevcut stok" value={qty(p.stock_quantity)} />
+          <InfoRow label={multi ? 'Toplam stok' : 'Mevcut stok'} value={qty(p.stock_quantity)} />
+          {multi ? <>{stocks.map((s) => <InfoRow key={s.branch_id} label={`${s.name}${s.branch_id === settings.activeBranchId ? ' (etkin)' : ''}`} value={qty(s.quantity)} color={s.quantity < 0 ? colors.danger : undefined} />)}<Divider /></> : null}
           <InfoRow label="Minimum stok" value={p.minimum_stock ? qty(p.minimum_stock) : 'Tanımlı değil'} />
           {p.maximum_stock !== null ? <InfoRow label="Maksimum stok" value={qty(p.maximum_stock)} /> : null}
           {p.location ? <InfoRow label="Konum" value={p.location} /> : null}
@@ -103,6 +116,8 @@ function Detail({ product: p, barcodes, stats, history, movements, settings, fif
           <InfoRow label="Son satış" value={day(stats.last_sale_day)} />
         </Card>
       </Section>
+
+      <BatchesSection product={p} batches={batches} alertDays={p.expiry_alert_days ?? settings.expiryAlertDays} multi={multi} />
 
       <Section title="Fiyat">
         <Card style={styles.rows}>
@@ -138,7 +153,7 @@ function Detail({ product: p, barcodes, stats, history, movements, settings, fif
         <Card style={styles.list}>
           {movements.length ? movements.map((m) => (
             <ListRow key={m.id} icon={m.quantity > 0 ? 'arrow-down' : 'arrow-up'} iconTone={m.quantity > 0 ? 'success' : 'neutral'} title={MOVEMENT_LABELS[m.movement_type]}
-              subtitle={`${formatDateTime(m.created_at)} · Kalan ${qty(m.stock_after)}${m.description ? `\n${m.description}` : ''}`} value={`${m.quantity > 0 ? '+' : ''}${qty(m.quantity)}`} />
+              subtitle={movementNote(m)} value={`${m.quantity > 0 ? '+' : ''}${qty(m.quantity)}`} />
           )) : <Txt color={colors.textMuted} style={styles.none}>Henüz stok hareketi yok.</Txt>}
         </Card>
       </Section>
@@ -161,7 +176,7 @@ const styles = StyleSheet.create({
   head: { flexDirection: 'row', gap: spacing.lg },
   headText: { flex: 1, gap: 3 },
   badges: { flexDirection: 'row', gap: spacing.sm, marginTop: 4 },
-  actions: { flexDirection: 'row', gap: spacing.sm },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   action: { flexGrow: 1, paddingHorizontal: spacing.md },
   rows: { gap: 2 },
   list: { gap: 0, paddingVertical: spacing.xs },

@@ -10,13 +10,14 @@ import { PAYMENT_LABELS, SALE_STATUS_LABELS } from '@/services/domain';
 import { cancelSale, getSale, getSaleItems, getSalePayments, listReturns } from '@/services/sales';
 import { getSettings, methodNote } from '@/services/settings';
 import { colors, spacing } from '@/theme';
-import { Badge, Button, Card, Chip, Divider, EmptyState, ErrorState, Field, InfoRow, ListRow, Loading, Notice, Screen, Section, Sheet, toast, Txt, useAction, useQuery } from '@/ui';
+import { Badge, Button, Card, Chip, Divider, EmptyState, ErrorState, Field, InfoRow, ListRow, Loading, Notice, Screen, Section, Sheet, toast, Txt, useAction, useBranches, useQuery } from '@/ui';
 
 const REASONS = ['Yanlış ürün okutuldu', 'Yanlış tutar', 'Müşteri vazgeçti'];
 
 export default function SaleDetail() {
   const id = Number(useLocalSearchParams<{ id: string }>().id);
   const { busy, run } = useAction();
+  const multi = useBranches()?.multi;
   const [cancelling, setCancelling] = useState(false);
   const [reason, setReason] = useState('');
   const { data, error, refresh } = useQuery(async (db) => ({
@@ -32,7 +33,7 @@ export default function SaleDetail() {
     const ok = await run(async (db) => { await cancelSale(db, id, reason); return true; });
     if (!ok) return;
     setCancelling(false);
-    toast('Satış iptal edildi, ürünler stoka döndü.');
+    toast(multi ? `Satış iptal edildi, ürünler ${sale.branch_name} stokuna döndü.` : 'Satış iptal edildi, ürünler stoka döndü.');
   };
   const returnable = sale.status === 'completed' || sale.status === 'partially_returned';
   return (
@@ -45,7 +46,7 @@ export default function SaleDetail() {
       {title}
       <Card>
         <View style={styles.head}>
-          <View style={styles.flex}><Txt variant="strong">{sale.transaction_number}</Txt><Txt variant="small">{whenLabel(sale.sale_at)}</Txt></View>
+          <View style={styles.flex}><Txt variant="strong">{sale.transaction_number}</Txt><Txt variant="small">{whenLabel(sale.sale_at)}{multi ? ` · ${sale.branch_name}` : ''}</Txt></View>
           <Badge label={SALE_STATUS_LABELS[sale.status]} tone={SALE_TONES[sale.status]} />
         </View>
         <Txt style={styles.amount}>{formatMoney(sale.total_amount)}</Txt>
@@ -79,7 +80,7 @@ export default function SaleDetail() {
           <Card>
             {returns.map((r, i) => (
               <ListRow key={`${r.return_id}-${i}`} icon="return-down-back-outline" iconTone={r.restockable ? 'success' : 'danger'} title={`${r.product_name} · ${formatQty(r.quantity, r.unit)}`} value={formatMoney(-r.amount)}
-                subtitle={[whenLabel(r.created_at), PAYMENT_LABELS[r.refund_method], r.restockable ? 'Stoka döndü' : 'Hasarlı, stoka dönmedi', r.reason].filter(Boolean).join(' · ')} />
+                subtitle={[whenLabel(r.created_at), PAYMENT_LABELS[r.refund_method], r.restockable ? 'Stoka döndü' : 'Hasarlı, stoka dönmedi', multi && r.branch_id !== sale.branch_id && r.branch_name, r.reason].filter(Boolean).join(' · ')} />
             ))}
           </Card>
         </Section>
@@ -96,7 +97,7 @@ export default function SaleDetail() {
         </Section>
       )}
       <Sheet visible={cancelling} onClose={() => setCancelling(false)} title="Satışı iptal et">
-        <Txt color={colors.textMuted}>Ürünler stoka döner, {formatMoney(sale.total_amount)} satış ve tahsilattan düşülür. Kayıt geçmişte iptal olarak kalır.</Txt>
+        <Txt color={colors.textMuted}>Ürünler {multi ? `${sale.branch_name} stokuna` : 'stoka'} döner, {formatMoney(sale.total_amount)} satış ve tahsilattan düşülür. Kayıt geçmişte iptal olarak kalır.</Txt>
         <View style={styles.chips}>{REASONS.map((r) => <Chip key={r} label={r} selected={reason === r} onPress={() => setReason(r)} />)}</View>
         <Field label="İptal nedeni" value={reason} onChangeText={setReason} />
         <Button kind="danger" title="Satışı iptal et" loading={busy} onPress={() => void cancel()} />

@@ -33,8 +33,8 @@ const FONT = Platform.OS === 'web' ? 'system-ui, sans-serif' : undefined;
  * Tek eksenli çubuk ya da çizgi grafik. Bir noktaya dokununca değeri üstte yazar.
  * `secondary` verilirse aynı ölçekte ikinci seri çizilir (ör. kâr).
  */
-export function TrendChart({ points, type = 'bar', seriesLabel, secondaryLabel, format = formatMoney }: {
-  points: ChartPoint[]; type?: 'bar' | 'line'; seriesLabel: string; secondaryLabel?: string; format?: (value: number) => string;
+export function TrendChart({ points, type = 'bar', seriesLabel, secondaryLabel, format = formatMoney, formatAxis = shortMoney }: {
+  points: ChartPoint[]; type?: 'bar' | 'line'; seriesLabel: string; secondaryLabel?: string; format?: (value: number) => string; /** Tutar olmayan serilerde eksen yazısı */ formatAxis?: (value: number) => string;
 }) {
   const [width, setWidth] = useState(0);
   const [selectedKey, setSelected] = useState<string | null>(null);
@@ -66,7 +66,7 @@ export function TrendChart({ points, type = 'bar', seriesLabel, secondaryLabel, 
           {ticks.map((t) => (
             <G key={t}>
               <Line x1={LEFT} x2={width} y1={y(t)} y2={y(t)} stroke={colors.border} strokeWidth={1} />
-              <SvgText x={LEFT - 6} y={y(t) + 4} fontSize={11} fontFamily={FONT} fill={colors.textMuted} textAnchor="end">{shortMoney(t)}</SvgText>
+              <SvgText x={LEFT - 6} y={y(t) + 4} fontSize={11} fontFamily={FONT} fill={colors.textMuted} textAnchor="end">{formatAxis(t)}</SvgText>
             </G>
           ))}
           {selected ? <Rect x={x(points.indexOf(selected)) - slot / 2} y={TOP} width={slot} height={plotH} fill={colors.primarySoft} /> : null}

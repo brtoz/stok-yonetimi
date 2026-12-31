@@ -7,7 +7,7 @@ import { ProductCard } from '@/features/products/ProductCard';
 import { getCategory } from '@/services/categories';
 import { countProducts, listProducts, PRODUCT_SORTS, type StockFilter } from '@/services/products';
 import { colors, radius, spacing } from '@/theme';
-import { Chip, ChipRow, EmptyState, ErrorState, Icon, IconButton, Loading, Screen, SearchBar, Txt, useDebounced, useQuery, type IconName } from '@/ui';
+import { BranchFilter, Chip, ChipRow, EmptyState, ErrorState, Icon, IconButton, Loading, Screen, SearchBar, Txt, useBranches, useDebounced, useQuery, type IconName } from '@/ui';
 
 const PAGE = 50;
 const STOCK_FILTERS: { value: StockFilter; label: string }[] = [
@@ -20,6 +20,9 @@ export default function ProductsScreen() {
   const params = useLocalSearchParams<{ stock?: string }>();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<ListFilter>(DEFAULT_FILTER);
+  const [branch, setBranch] = useState<number | null>(null);
+  const multi = useBranches()?.multi;
+  const branchId = multi && branch ? branch : undefined;
   const [paging, setPaging] = useState({ key: '', pages: 1 });
   const [sheet, setSheet] = useState<'sort' | 'filter' | null>(null);
 
@@ -31,6 +34,7 @@ export default function ProductsScreen() {
     if (stock) {
       setFilter({ ...DEFAULT_FILTER, stock });
       setSearch('');
+      setBranch(null);
     }
   }
   useEffect(() => {
@@ -38,10 +42,10 @@ export default function ProductsScreen() {
   }, [navigation, params.stock]);
 
   const query = useDebounced(search);
-  const key = JSON.stringify([query, filter]);
+  const key = JSON.stringify([query, filter, branchId]);
   const limit = PAGE * (paging.key === key ? paging.pages : 1);
   const { data, error, refresh } = useQuery(async (db) => {
-    const where = { ...filter, search: query };
+    const where = { ...filter, search: query, branchId };
     const [items, total] = [await listProducts(db, { ...where, limit }), await countProducts(db, where)];
     const { categoryId, groupId } = filter;
     return {
@@ -55,7 +59,7 @@ export default function ProductsScreen() {
   }, [key, limit]);
 
   const patch = (change: Partial<ListFilter>) => setFilter((f) => ({ ...f, ...change }));
-  const reset = () => { setSearch(''); setFilter((f) => ({ ...DEFAULT_FILTER, sort: f.sort, descending: f.descending })); };
+  const reset = () => { setSearch(''); setBranch(null); setFilter((f) => ({ ...DEFAULT_FILTER, sort: f.sort, descending: f.descending })); };
   const more = () => { if (data?.key === key && data.items.length < data.total && data.items.length >= limit) setPaging({ key, pages: limit / PAGE + 1 }); };
 
   const tags = [
@@ -80,6 +84,7 @@ export default function ProductsScreen() {
         </View>
         <SearchBar value={search} onChangeText={setSearch} placeholder="Ürün adı, marka veya barkod" onScan={() => router.push('/scan')} />
         <ChipRow>{STOCK_FILTERS.map((s) => <Chip key={s.value} label={s.label} selected={filter.stock === s.value} onPress={() => patch({ stock: s.value })} />)}</ChipRow>
+        <BranchFilter value={branch} onChange={setBranch} />
         <View style={styles.tools}>
           <Txt variant="small" style={styles.flex}>{data ? `${data.total} ürün` : ''}</Txt>
           <Tool icon={filter.descending ? 'arrow-down' : 'arrow-up'} label={PRODUCT_SORTS[filter.sort].label} hint="Sıralamayı değiştir" onPress={() => setSheet('sort')} />
@@ -89,7 +94,7 @@ export default function ProductsScreen() {
       </View>
       {error && data?.key !== key ? <ErrorState message={error} onRetry={() => void refresh()} /> : !data ? <Loading /> : (
         <FlatList key={data.key} data={data.items} keyExtractor={(p) => String(p.id)} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-          renderItem={({ item }) => <ProductCard product={item} onPress={() => router.push({ pathname: '/product/[id]', params: { id: String(item.id) } })} />}
+          renderItem={({ item }) => <ProductCard product={item} byBranch={branchId !== undefined} onPress={() => router.push({ pathname: '/product/[id]', params: { id: String(item.id) } })} />}
           onEndReached={more} onEndReachedThreshold={0.6} ListEmptyComponent={empty()}
           ListFooterComponent={data.items.length < data.total ? <ActivityIndicator color={colors.primary} style={styles.footer} /> : undefined} />
       )}

@@ -113,6 +113,20 @@ export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
   });
 }
 
+/**
+ * Alınan malın bir kısmı hâlâ başka şubedeyse, bu şubede duran başka partiler onun yerine silinmesin.
+ * Kaldığı şubeden geri aktarılınca iptal edilebilir.
+ */
+async function assertNotMoved(tx: Db, id: number, branchId: number): Promise<void> {
+  const moved = await tx.get<{ product: string; branch: string }>(
+    `SELECT p.name AS product, br.name AS branch FROM stock_movements m
+       JOIN product_batches o ON o.movement_id = m.id
+       JOIN product_batches b ON b.product_id = m.product_id AND b.remaining > 0 AND b.branch_id <> ? AND b.origin_id = o.id
+       JOIN products p ON p.id = b.product_id JOIN branches br ON br.id = b.branch_id
+      WHERE m.reference_type = 'purchase' AND m.reference_id = ? LIMIT 1`, [branchId, id]);
+  if (moved) throw new AppError(`${moved.product}: bu alıştaki malın bir kısmı ${moved.branch} şubesinde. Önce geri aktarın, sonra alışı iptal edin.`, 'moved_stock');
+}
+
 /** Alışı ters hareketle iptal eder. Malın bir kısmı satıldıysa ve stok yetmiyorsa reddedilir. */
 export function cancelPurchase(db: Db, id: number): Promise<void> {
   return db.tx(async (tx) => {
@@ -121,6 +135,7 @@ export function cancelPurchase(db: Db, id: number): Promise<void> {
     if (purchase.status !== 'completed') throw new AppError('Bu alış zaten iptal edilmiş.');
     const items = await tx.all<PurchaseItem>(
       'SELECT * FROM purchase_items WHERE purchase_id = ?', [id]);
+    await assertNotMoved(tx, id, purchase.branch_id);
     for (const item of items) {
       if ((await getBranchStock(tx, item.product_id, purchase.branch_id)) < item.quantity) {
         throw new AppError(`${item.product_name}: alınan miktarın bir kısmı stoktan çıkmış, alış iptal edilemez.`, 'insufficient_stock');
@@ -161,7 +176,7 @@ export async function payPurchase(db: Db, id: number, amount: number): Promise<v
 
 const SELECT = `SELECT p.*, br.name AS branch_name, s.name AS supplier_name,
    (SELECT COUNT(*) FROM purchase_items i WHERE i.purchase_id = p.id) AS item_count,
-   (SELECT group_concat(product_name, ', ') FROM purchase_items i WHERE i.purchase_id = p.id) AS item_names
+   (SELECT group_concat(product_name, ', ') FROM (SELECT product_name FROM purchase_items i WHERE i.purchase_id = p.id GROUP BY i.product_id ORDER BY MIN(i.id))) AS item_names
   FROM purchases p JOIN branches br ON br.id = p.branch_id LEFT JOIN suppliers s ON s.id = p.supplier_id`;
 
 export interface PurchaseFilter { range?: DayRange; supplierId?: number; branchId?: number }

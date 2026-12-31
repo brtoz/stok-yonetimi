@@ -1,4 +1,4 @@
-import { Stack, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
 import { FlatList, StyleSheet, View } from 'react-native';
 
@@ -13,7 +13,7 @@ import { formatMoney } from '@/lib/numbers';
 import { METHOD_GROUP_LABELS } from '@/services/domain';
 import { colors, spacing } from '@/theme';
 import {
-  Badge, Button, Card, DateField, Divider, EmptyState, InfoRow, ListRow, Notice, Screen, Section, Segmented, SelectField, Sheet, SwitchRow, toast, Txt, useAction, useQuery,
+  Badge, BranchField, Button, Card, DateField, Divider, EmptyState, InfoRow, ListRow, Notice, Screen, Section, Segmented, SelectField, Sheet, SwitchRow, toast, Txt, useAction, useBranches, useQuery,
 } from '@/ui';
 
 const TYPES: { value: ReportType; label: string }[] = [{ value: 'pos', label: 'POS (yalnız kart)' }, { value: 'register', label: 'Kasa (tüm ödemeler)' }];
@@ -21,7 +21,7 @@ const TYPES: { value: ReportType; label: string }[] = [{ value: 'pos', label: 'P
 export default function ImportScreen() {
   const { busy, run } = useAction();
   const [file, setFile] = useState<{ key: number; data: PickedFile } | null>(null);
-  const [result, setResult] = useState<(ImportResult & { failed: number }) | null>(null);
+  const [result, setResult] = useState<(ImportResult & { failed: number; branchId?: number }) | null>(null);
 
   const pick = async () => {
     const data = await run(async () => pickReportFile());
@@ -39,8 +39,12 @@ export default function ImportScreen() {
   );
 }
 
-function ImportForm({ file, picking, onPick, onDone }: { file: PickedFile; picking: boolean; onPick: () => void; onDone: (result: ImportResult & { failed: number }) => void }) {
+function ImportForm({ file, picking, onPick, onDone }: { file: PickedFile; picking: boolean; onPick: () => void; onDone: (result: ImportResult & { failed: number; branchId?: number }) => void }) {
   const { busy, run } = useAction();
+  const params = useLocalSearchParams<{ branch?: string }>();
+  const branches = useBranches();
+  const [chosenBranch, setChosenBranch] = useState<number | null>(Number(params.branch) || null);
+  const branchId = chosenBranch ?? branches?.activeId;
   const [initial] = useState(() => {
     const index = bestTable(file.tables);
     const layout = detectLayout(file.tables[index]);
@@ -59,7 +63,7 @@ function ImportForm({ file, picking, onPick, onDone }: { file: PickedFile; picki
   const ready = mapping.amount !== null;
   const { rows, skipped } = useMemo(
     () => (ready ? parseRows(table, layout, { type, fallbackDay: day }) : { rows: [], skipped: [] }), [table, layout, type, day, ready]);
-  const duplicates = useQuery((db) => countDuplicates(db, rows), [index, layout, type, day]).data ?? 0;
+  const duplicates = useQuery((db) => (branchId ? countDuplicates(db, rows, branchId) : Promise.resolve(0)), [index, layout, type, day, branchId]).data ?? 0;
   const failed = skipped.filter((s) => s.kind === 'error').length;
   const adding = keepDuplicates ? rows.length : rows.length - duplicates;
   const days = useMemo(() => {
@@ -86,14 +90,14 @@ function ImportForm({ file, picking, onPick, onDone }: { file: PickedFile; picki
   const setField = (field: FieldKey, column: number) => setLayout((l) => ({ ...l, mapping: { ...l.mapping, [field]: column < 0 ? null : column } }));
 
   const save = async () => {
-    const result = await run((db) => importTransactions(db, { rows, type, source: file.source, file: file.name, keepDuplicates }));
+    const result = await run((db) => importTransactions(db, { branchId, rows, type, source: file.source, file: file.name, keepDuplicates }));
     if (!result) return;
     if (result.added) toast(`${result.added} işlem aktarıldı`);
-    onDone({ ...result, failed });
+    onDone({ ...result, failed, branchId });
   };
 
   return (
-    <Screen footer={<Button title={adding ? `${adding} işlemi aktar` : 'Aktarılacak yeni işlem yok'} disabled={!adding} loading={busy} onPress={() => void save()} />}>
+    <Screen footer={<Button title={adding ? `${adding} işlemi aktar` : 'Aktarılacak yeni işlem yok'} disabled={!adding || !branchId} loading={busy} onPress={() => void save()} />}>
       <Stack.Screen options={{ title: 'Dosyayı kontrol et' }} />
       <Card>
         <ListRow icon="document-text-outline" title={file.name} subtitle={`${table.rows.length} satır`} />
@@ -103,6 +107,7 @@ function ImportForm({ file, picking, onPick, onDone }: { file: PickedFile; picki
         ) : null}
       </Card>
 
+      <BranchField label="Raporun şubesi" value={branchId ?? null} onChange={setChosenBranch} />
       <Section title="Rapor türü">
         <Segmented options={TYPES} value={type} onChange={setType} />
         <Txt variant="small">{type === 'pos' ? 'Bütün işlemler kart sayılır, yalnızca kartlı satışlarla karşılaştırılır.' : 'Nakit, kart ve diğer ödemelerin tamamıyla karşılaştırılır.'}</Txt>
@@ -186,12 +191,13 @@ const SkippedLine = ({ item }: { item: SkippedRow }) => (
   </View>
 );
 
-function ResultView({ result, onMore }: { result: ImportResult & { failed: number }; onMore: () => void }) {
+function ResultView({ result, onMore }: { result: ImportResult & { failed: number; branchId?: number }; onMore: () => void }) {
   const router = useRouter();
+  const dayHref = (day: string) => (result.branchId ? `/pos/${day}?branch=${result.branchId}` as const : `/pos/${day}` as const);
   return (
     <Screen footer={(
       <>
-        {result.days.length === 1 ? <Button title="Eşleştirmeyi gör" onPress={() => router.replace(`/pos/${result.days[0].day}`)} /> : null}
+        {result.days.length === 1 ? <Button title="Eşleştirmeyi gör" onPress={() => router.replace(dayHref(result.days[0].day))} /> : null}
         <Button kind="secondary" title="Başka dosya aktar" onPress={onMore} />
       </>
     )}>
@@ -208,7 +214,7 @@ function ResultView({ result, onMore }: { result: ImportResult & { failed: numbe
             {result.days.map(({ day, added }, i) => (
               <View key={day}>
                 {i ? <Divider /> : null}
-                <ListRow icon="calendar-outline" title={formatDay(day)} subtitle={`${added} işlem eklendi`} chevron onPress={() => router.push(`/pos/${day}`)} />
+                <ListRow icon="calendar-outline" title={formatDay(day)} subtitle={`${added} işlem eklendi`} chevron onPress={() => router.push(dayHref(day))} />
               </View>
             ))}
           </Card>

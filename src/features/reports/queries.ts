@@ -1,9 +1,19 @@
 import type { Db } from '@/db/types';
-import type { Day } from '@/lib/dates';
+import type { Day, DayRange } from '@/lib/dates';
 import { formatQty } from '@/lib/numbers';
 import { getPosBranchTotals, posDifference } from '@/services/dayEnd';
 import { methodGroup, type MethodGroup, type MovementType, type PaymentMethod } from '@/services/domain';
-import { inBranch, scopeParams, type Scope } from '@/services/reports';
+import { getSalesSummary, getStockReport, inBranch, scopeParams, type Scope } from '@/services/reports';
+
+export { getStockByUnit } from '@/services/reports';
+
+/** Rapor başlığında ve dışa aktarımda yazan şube; tek şube varken undefined. */
+export async function getBranchLabel(db: Db, branchId?: number): Promise<string | undefined> {
+  const branches = await db.all<{ id: number; name: string; is_active: number }>('SELECT id, name, is_active FROM branches');
+  const own = branches.find((b) => b.id === branchId);
+  if (branches.filter((b) => b.is_active).length > 1) return own?.name ?? 'Tüm şubeler';
+  return own && !own.is_active ? own.name : undefined;
+}
 
 /** Farklı birimler toplanamaz: "120 adet · 3,5 kg" */
 export function unitTotals(rows: { unit: string; quantity: number }[]): string {
@@ -12,9 +22,27 @@ export function unitTotals(rows: { unit: string; quantity: number }[]): string {
   return [...totals].filter(([, q]) => q !== 0).sort((a, b) => b[1] - a[1]).map(([unit, q]) => formatQty(q, unit)).join(' · ') || '0';
 }
 
-export const getStockByUnit = (db: Db, branchId?: number) =>
-  db.all<{ unit: string; quantity: number }>(`SELECT p.unit, SUM(MAX(s.quantity,0)) AS quantity FROM product_stock s JOIN products p ON p.id = s.product_id
-      WHERE p.is_active = 1 AND ${inBranch('s.branch_id')} GROUP BY p.unit`, [branchId ?? null, branchId ?? null]);
+/** Bu şubede daha önce bulunmuş, şimdi bitmiş, ama başka şubede olan ürünlerin adları */
+export const getTransferable = async (db: Db, branchId: number): Promise<string[]> =>
+  (await db.all<{ name: string }>(
+    `SELECT p.name FROM product_stock s JOIN products p ON p.id = s.product_id WHERE s.branch_id = ? AND s.quantity <= 0 AND p.is_active = 1
+        AND EXISTS (SELECT 1 FROM product_stock o WHERE o.product_id = p.id AND o.branch_id <> s.branch_id AND o.quantity > 0) ORDER BY p.search_name`, [branchId])).map((p) => p.name);
+
+export interface BranchRow { id: number; name: string; revenue: number; profit: number; margin: number | null; sales: number; costValue: number; saleValue: number }
+/** Aktif şubeler; pasif şube yalnızca dönemde satışı varsa görünür. */
+export async function getBranchComparison(db: Db, range: DayRange): Promise<BranchRow[]> {
+  const rows: BranchRow[] = [];
+  for (const b of await db.all<{ id: number; name: string; is_active: number }>('SELECT id, name, is_active FROM branches ORDER BY id')) {
+    const summary = await getSalesSummary(db, { from: range.from, to: range.to, branchId: b.id });
+    if (!b.is_active && !summary.saleCount && !summary.netSales) continue;
+    const stock = await getStockReport(db, b.id);
+    rows.push({
+      id: b.id, name: b.is_active ? b.name : `${b.name} (pasif)`, revenue: summary.netSales, profit: summary.grossProfit, margin: summary.margin, sales: summary.saleCount,
+      costValue: stock.costValue, saleValue: stock.saleValue,
+    });
+  }
+  return rows.sort((a, b) => b.revenue - a.revenue);
+}
 
 export interface GroupSalesRow { key: string; name: string; category: string | null; revenue: number }
 /** Ürün grubuna göre satış; grubu olmayan ürünler tek satırda toplanır. */
@@ -33,11 +61,13 @@ export const getPurchasedProducts = (db: Db, range: Scope) =>
       WHERE a.status = 'completed' AND a.purchase_day BETWEEN ? AND ? AND ${inBranch('a.branch_id')} GROUP BY p.id ORDER BY total DESC, p.search_name`, scopeParams(range));
 
 export interface MovementTotalRow { type: MovementType; count: number; incoming: number; outgoing: number }
+/** Şubeler arası transfer yalnızca tek şubeye bakılırken giriş veya çıkıştır. */
 export const getMovementTotals = (db: Db, range: Scope) =>
   db.all<MovementTotalRow>(
     `SELECT movement_type AS type, COUNT(*) AS count, SUM(CASE WHEN quantity > 0 THEN cost_total ELSE 0 END) AS incoming,
             SUM(CASE WHEN quantity < 0 THEN cost_total ELSE 0 END) AS outgoing
-       FROM stock_movements WHERE day BETWEEN ? AND ? AND ${inBranch('branch_id')} GROUP BY movement_type ORDER BY count DESC`, scopeParams(range));
+       FROM stock_movements WHERE day BETWEEN ? AND ? AND ${inBranch('branch_id')} AND (? IS NOT NULL OR movement_type NOT IN ('transfer_in','transfer_out'))
+      GROUP BY movement_type ORDER BY count DESC`, [...scopeParams(range), range.branchId ?? null]);
 
 /** Ürün başına KDV ayrıştırılmış ciro; KDV hariç kâr marjının paydası. */
 export async function getNetOfVat(db: Db, range: Scope): Promise<Map<number, number>> {

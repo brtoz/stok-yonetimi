@@ -142,7 +142,8 @@ function buildWhere(filter: ProductFilter) {
 export function listProducts(db: Db, filter: ProductFilter = {}): Promise<Product[]> {
   const { sql, params } = buildWhere(filter);
   const direction = filter.descending ? 'DESC' : 'ASC';
-  const parts = PRODUCT_SORTS[filter.sort ?? 'name'].sql.split(/, (?![^(]*\))/);
+  const sort = filter.sort ?? 'name';
+  const parts = (sort === 'stock' && filter.branchId !== undefined ? 'branch_stock' : PRODUCT_SORTS[sort].sql).split(/, (?![^(]*\))/);
   const order = parts.map((part) => (part.includes('IS NULL') ? part : `${part} ${direction}`)).join(', ');
   return db.all<Product>(`${select(filter.branchId)} WHERE ${sql} ORDER BY ${order}, p.id LIMIT ? OFFSET ?`, [
     ...params, filter.limit ?? 100, filter.offset ?? 0,
@@ -152,11 +153,11 @@ export async function countProducts(db: Db, filter: ProductFilter = {}): Promise
   const { sql, params } = buildWhere(filter);
   return (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM products p WHERE ${sql}`, params))!.n;
 }
-export const getProduct = (db: Db, id: number) => db.get<Product>(`${select()} WHERE p.id = ?`, [id]);
+export const getProduct = (db: Db, id: number, branchId?: number) => db.get<Product>(`${select(branchId)} WHERE p.id = ?`, [id]);
 
 /** Birincil veya alternatif barkod. Pasif ürünler de döner (is_active = 0). */
-export const findByBarcode = (db: Db, barcode: string) =>
-  db.get<Product>(`${select()} WHERE p.id = (SELECT product_id FROM product_barcodes WHERE barcode = ?)`, [normalizeBarcode(barcode)]);
+export const findByBarcode = (db: Db, barcode: string, branchId?: number) =>
+  db.get<Product>(`${select(branchId)} WHERE p.id = (SELECT product_id FROM product_barcodes WHERE barcode = ?)`, [normalizeBarcode(barcode)]);
 
 export async function getBarcodes(db: Db, productId: number): Promise<string[]> {
   const rows = await db.all<{ barcode: string }>(

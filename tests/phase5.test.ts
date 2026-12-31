@@ -15,7 +15,8 @@ import { getSalesSummary, getStockReport } from '@/services/reports';
 import { cancelSale, createReturn, createSale, getSaleItems } from '@/services/sales';
 import { updateSettings } from '@/services/settings';
 import { adjustStock, saveStockCount, verifyStockIntegrity } from '@/services/stock';
-import { importTransactions, getDayDetail } from '@/features/pos/service';
+import { deleteReport, getDayDetail, importTransactions, linkRecord } from '@/features/pos/service';
+import { getPosDays } from '@/features/reports/queries';
 
 import { addProduct, testDb } from './helpers';
 
@@ -149,6 +150,71 @@ describe('şubeler', () => {
     }
     await sound();
   });
+  it('transferden dönen malın alışı iptal edilince başka parti değil kendi partisi çıkar; mal başka şubedeyken iptal edilemez', async () => {
+    const id = await addProduct(db, {});
+    await buy(id, 1000, 100, day(3));
+    const purchase = await buy(id, 1000, 300, day(50));
+    const [first] = await listBatches(db, id);
+    await updateBatch(db, first.id, { expiryDate: day(60) });
+    const move = (fromBranchId: number, toBranchId: number) => transferStock(db, { fromBranchId, toBranchId, items: [{ productId: id, quantity: 1000 }] });
+    await move(1, depot);
+    expect(await left(id, depot)).toEqual([[day(50), 1000]]);
+    await expect(cancelPurchase(db, purchase)).rejects.toThrow('Depo');
+    await move(depot, 1);
+    await updateBatch(db, first.id, { expiryDate: day(3) });
+    await cancelPurchase(db, purchase);
+    expect(await left(id)).toEqual([[day(3), 1000]]);
+    await sound();
+  });
+  it('eksiye düşüren satış iptal edilince partiden çıkan mal kendi SKT\'siyle döner', async () => {
+    await updateSettings(db, { allowNegativeStock: true });
+    const id = await addProduct(db, {});
+    await buy(id, 2000, 100, day(5));
+    await cancelSale(db, await sell(id, 5000));
+    expect((await left(id)).filter(([, q]) => q)).toEqual([[day(5), 2000]]);
+    await sound();
+  });
+  it('transferin çıkış ve giriş değeri, iptalin maliyeti satışınkiyle kuruşu kuruşuna aynıdır', async () => {
+    await updateSettings(db, { costMethod: 'fifo' });
+    const id = await addProduct(db, {});
+    await buy(id, 1_000_000, 100);
+    await buy(id, 2_000_000, 101);
+    const value = async (type: string) => (await db.get<{ v: number }>('SELECT cost_total AS v FROM stock_movements WHERE movement_type = ? ORDER BY id DESC', [type]))!.v;
+    await transferStock(db, { fromBranchId: 1, toBranchId: depot, items: [{ productId: id, quantity: 3_000_000 }] });
+    expect([await value('transfer_out'), await value('transfer_in')]).toEqual([302_000, 302_000]);
+    await cancelSale(db, await sell(id, 3_000_000, { branchId: depot }));
+    expect([await value('sale'), await value('sale_cancel')]).toEqual([302_000, 302_000]);
+    const sale = await sell(id, 3_000_000, { branchId: depot });
+    await createReturn(db, { saleId: sale, items: [{ saleItemId: (await getSaleItems(db, sale))[0].id, quantity: 3_000_000, restockable: true }], refundMethod: 'cash' });
+    expect(await value('return_in')).toBe(await value('sale'));
+    await sound();
+  });
+  it('bütünlük denetimi hareket, şube stoku ve parti bozulmasını ayrı ayrı yakalar', async () => {
+    const id = await addProduct(db, { initialStock: 5000 });
+    await addProduct(db, { name: 'Stoksuz' });
+    const broken = async (sql: string, undo: string) => {
+      await db.run(sql);
+      expect((await verifyStockIntegrity(db)).map((r) => r.id)).toEqual([id]);
+      await db.run(undo);
+      await sound();
+    };
+    await broken('UPDATE products SET stock_quantity = 4000 WHERE stock_quantity = 5000', 'UPDATE products SET stock_quantity = 5000 WHERE stock_quantity = 4000');
+    await broken('UPDATE product_batches SET remaining = 4000', 'UPDATE product_batches SET remaining = 5000');
+    await broken(`UPDATE product_stock SET branch_id = ${depot}`, 'UPDATE product_stock SET branch_id = 1');
+    await broken('UPDATE product_stock SET quantity = 4000', 'UPDATE product_stock SET quantity = 5000');
+    await broken(`UPDATE product_batches SET branch_id = ${depot}`, 'UPDATE product_batches SET branch_id = 1');
+  });
+  it('kapalı şubeye stok yazılamaz; kapalı şubenin satışı iptal yerine açık şubede iade alınır', async () => {
+    const id = await addProduct(db, { initialStock: 2000 });
+    await transferStock(db, { fromBranchId: 1, toBranchId: depot, items: [{ productId: id, quantity: 2000 }] });
+    const sale = await sell(id, 2000, { branchId: depot });
+    await setBranchActive(db, depot, false);
+    await expect(cancelSale(db, sale)).rejects.toThrow('Depo şubesi kapalı');
+    await expect(adjustStock(db, { productId: id, type: 'manual_in', quantity: 1000, branchId: depot })).rejects.toThrow('kapalı');
+    await createReturn(db, { saleId: sale, branchId: 1, items: [{ saleItemId: (await getSaleItems(db, sale))[0].id, quantity: 2000, restockable: true }], refundMethod: 'cash' });
+    expect(await getProduct(db, id)).toMatchObject({ stock_quantity: 2000, branch_stock: 2000 });
+    await sound();
+  });
   it('şubede olmayan mal satılamaz; eksi stok açıkken bile taşınamaz', async () => {
     const id = await addProduct(db, { initialStock: 5000 });
     await expect(sell(id, 1000, { branchId: depot })).rejects.toThrow('Depo şubesinde yetersiz stok');
@@ -190,6 +256,27 @@ describe('şubeler', () => {
     expect(await load(depot)).toMatchObject({ added: 0, duplicates: 1 });
     expect((await getDayDetail(db, toDay(), depot))!.difference).toBe(0);
     expect((await buildDayEnd(db, toDay())).posDifference).toBe(0);
+  });
+  it('başka şubede alınan iade o şubenin POS\'una yazılır; bir şubenin raporu silinince diğeri etkilenmez', async () => {
+    const id = await addProduct(db, { initialStock: 10_000 });
+    await transferStock(db, { fromBranchId: 1, toBranchId: depot, items: [{ productId: id, quantity: 5000 }] });
+    const card = (branchId: number, quantity: number) => sell(id, quantity, { branchId, payments: [{ method: 'credit_card', amount: quantity }] });
+    const sale = await card(1, 4000);
+    await card(depot, 3000);
+    await createReturn(db, { saleId: sale, branchId: depot, items: [{ saleItemId: (await getSaleItems(db, sale))[0].id, quantity: 1000, restockable: true }], refundMethod: 'credit_card' });
+    const minutes = new Date().getHours() * 60 + new Date().getMinutes();
+    const load = (branchId: number, amounts: number[]) => importTransactions(db, {
+      type: 'pos', source: 'csv', branchId, rows: amounts.map((amount, line) => ({ line, day: toDay(), minutes, number: null, amount, group: 'card' as const, rawMethod: null })),
+    });
+    await load(1, [4000]);
+    await load(depot, [3000, -1000, 500]);
+    const range = { from: toDay(), to: toDay() };
+    expect((await getPosDays(db, range)).map((r) => [r.branchId, r.app, r.difference, r.matched, r.open])).toEqual([[1, 4000, 0, 1, 0], [depot, 2000, 500, 2, 1]]);
+    const detail = (await getDayDetail(db, toDay(), depot))!;
+    await expect(linkRecord(db, detail.records.find((r) => r.status === 'missing_in_app')!.id, `sale:${sale}:card`)).rejects.toThrow('artık yok');
+    await deleteReport(db, detail.reports[0].id);
+    expect((await getPosDays(db, range)).map((r) => [r.branchId, r.difference])).toEqual([[1, 0], [depot, null]]);
+    expect((await getDayDetail(db, toDay(), 1))!.counts.matched).toBe(1);
   });
   it('sayım etkin şubeyi düzeltir; stoklu veya etkin şube kapatılamaz', async () => {
     const id = await addProduct(db, { initialStock: 5000 });
