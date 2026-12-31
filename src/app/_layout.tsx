@@ -7,6 +7,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { openAppDatabase } from '@/db/client';
+import { DraftRecovery } from '@/features/products/DraftRecovery';
 import { colors } from '@/theme';
 import { ErrorState, FeedbackHost } from '@/ui';
 
@@ -42,6 +43,7 @@ export default function RootLayout() {
           </Stack>
         ) : <ErrorState message={status} onRetry={() => { setStatus('loading'); open(); }} />}
         <FeedbackHost />
+        {status === 'ready' ? <DraftRecovery /> : null}
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );

@@ -280,7 +280,7 @@ CREATE TABLE reconciliation_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   day TEXT NOT NULL,
   pos_transaction_id INTEGER UNIQUE REFERENCES pos_transactions(id) ON DELETE CASCADE,
-  unit_key TEXT UNIQUE,                    -- uygulama tarafı: 'sale:12:card' | 'return:3:cash' | 'cancel:5:card'
+  unit_key TEXT UNIQUE,                    -- uygulama tarafı: 'sale:12:card' | 'sale:12:card#2' | 'sale:12:all' | 'return:3:cash' | 'cancel:5:card'
   sale_id INTEGER REFERENCES sales(id),
   match_status TEXT NOT NULL CHECK (match_status IN
     ('matched','amount_diff','missing_in_app','missing_in_pos','manual_review')),
@@ -335,6 +335,8 @@ CREATE VIEW payment_facts AS
 
 const MIGRATIONS = [V1];
 export const SCHEMA_VERSION = MIGRATIONS.length;
+/** Güncel şemadaki tablo ve görünümler. Bir sürüm tablo kaldırırsa burada ayıklanmalıdır. */
+export const SCHEMA_OBJECTS = [...MIGRATIONS.join('\n').matchAll(/CREATE (?:TABLE|VIEW) (\w+)/g)].map((m) => m[1]);
 
 export async function migrate(raw: RawDriver): Promise<void> {
   await raw.exec('PRAGMA foreign_keys = ON');

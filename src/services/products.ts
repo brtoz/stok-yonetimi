@@ -160,6 +160,11 @@ async function writeBarcodes(tx: Db, productId: number, input: string[]): Promis
   }
 }
 
+const FIRST_PRICE = 'İlk kayıt';
+const EDITED_PRICE = 'Ürün düzenleme';
+/** Fiyat geçmişinde alıştan değil, elle girilen fiyatların kaynağı */
+export const MANUAL_PRICE_SOURCES = [FIRST_PRICE, EDITED_PRICE] as const;
+
 export async function recordPrice(
   tx: Db, productId: number, kind: 'purchase' | 'sale' | 'discount', oldPrice: number | null, newPrice: number | null, source: string,
 ): Promise<void> {
@@ -208,9 +213,9 @@ export function createProduct(db: Db, input: ProductInput): Promise<number> {
     const { lastId: id } = await tx.run(
       `INSERT INTO products (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`, Object.values(row));
     await writeBarcodes(tx, id, input.barcodes);
-    await recordPrice(tx, id, 'purchase', null, input.purchasePrice, 'İlk kayıt');
-    await recordPrice(tx, id, 'sale', null, input.salePrice, 'İlk kayıt');
-    await recordPrice(tx, id, 'discount', null, input.discountPrice ?? null, 'İlk kayıt');
+    await recordPrice(tx, id, 'purchase', null, input.purchasePrice, FIRST_PRICE);
+    await recordPrice(tx, id, 'sale', null, input.salePrice, FIRST_PRICE);
+    await recordPrice(tx, id, 'discount', null, input.discountPrice ?? null, FIRST_PRICE);
     if (input.initialStock) {
       await applyMovement(tx, {
         productId: id, type: 'manual_in', quantity: input.initialStock, unitCostX100: input.purchasePrice * 100,
@@ -233,12 +238,17 @@ export function updateProduct(db: Db, id: number, input: ProductInput): Promise<
     const row: Record<string, SqlValue> = columns(input);
     // Stoku olmayan üründe maliyet, elle girilen alış fiyatından başlar.
     if (old.stock_quantity <= 0) row.avg_cost_x100 = input.purchasePrice * 100;
+    else if (old.avg_cost_x100 === 0 && input.purchasePrice > 0) {
+      // Maliyeti hiç girilmemiş stok, ilk yazılan alış fiyatıyla değerlenir.
+      row.avg_cost_x100 = input.purchasePrice * 100;
+      await tx.run('UPDATE product_batches SET unit_cost_x100 = ? WHERE product_id = ? AND remaining > 0 AND unit_cost_x100 = 0', [input.purchasePrice * 100, id]);
+    }
     const keys = Object.keys(row);
     await tx.run(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, [...Object.values(row), id]);
     await writeBarcodes(tx, id, input.barcodes);
-    await recordPrice(tx, id, 'purchase', old.purchase_price, input.purchasePrice, 'Ürün düzenleme');
-    await recordPrice(tx, id, 'sale', old.sale_price, input.salePrice, 'Ürün düzenleme');
-    await recordPrice(tx, id, 'discount', old.discount_price, input.discountPrice ?? null, 'Ürün düzenleme');
+    await recordPrice(tx, id, 'purchase', old.purchase_price, input.purchasePrice, EDITED_PRICE);
+    await recordPrice(tx, id, 'sale', old.sale_price, input.salePrice, EDITED_PRICE);
+    await recordPrice(tx, id, 'discount', old.discount_price, input.discountPrice ?? null, EDITED_PRICE);
   });
 }
 

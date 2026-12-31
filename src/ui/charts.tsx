@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, View } from 'react-native';
 import Svg, { Circle, G, Line, Path, Rect, Text as SvgText } from 'react-native-svg';
 
 import { formatMoney } from '@/lib/numbers';
@@ -26,6 +26,8 @@ const HEIGHT = 190;
 const LEFT = 42;
 const BOTTOM = 22;
 const TOP = 8;
+/** Web'de SVG metni tarayıcının serifli yazı tipine düşer. */
+const FONT = Platform.OS === 'web' ? 'system-ui, sans-serif' : undefined;
 
 /**
  * Tek eksenli çubuk ya da çizgi grafik. Bir noktaya dokununca değeri üstte yazar.
@@ -52,18 +54,19 @@ export function TrendChart({ points, type = 'bar', seriesLabel, secondaryLabel, 
   const total = points.reduce((t, p) => t + p.value, 0);
   const totalSecondary = points.reduce((t, p) => t + (p.secondary ?? 0), 0);
   return (
-    <View onLayout={(e) => setWidth(e.nativeEvent.layout.width)} accessibilityRole="image" accessibilityLabel={`${seriesLabel} grafiği, toplam ${format(total)}`}>
+    <View onLayout={(e) => setWidth(e.nativeEvent.layout.width)} accessibilityLabel={`${seriesLabel} grafiği, toplam ${format(total)}`}>
       <View style={styles.legend}>
         <Legend color={colors.primary} label={seriesLabel} value={format(selected ? selected.value : total)} />
         {secondaryLabel ? <Legend color={colors.success} label={secondaryLabel} value={format(selected ? (selected.secondary ?? 0) : totalSecondary)} /> : null}
         <Txt variant="small">{selected ? selected.label : 'Toplam'}</Txt>
       </View>
       {width > 0 ? (
+        <View>
         <Svg width={width} height={HEIGHT}>
           {ticks.map((t) => (
             <G key={t}>
               <Line x1={LEFT} x2={width} y1={y(t)} y2={y(t)} stroke={colors.border} strokeWidth={1} />
-              <SvgText x={LEFT - 6} y={y(t) + 4} fontSize={11} fill={colors.textMuted} textAnchor="end">{shortMoney(t)}</SvgText>
+              <SvgText x={LEFT - 6} y={y(t) + 4} fontSize={11} fontFamily={FONT} fill={colors.textMuted} textAnchor="end">{shortMoney(t)}</SvgText>
             </G>
           ))}
           {selected ? <Rect x={x(points.indexOf(selected)) - slot / 2} y={TOP} width={slot} height={plotH} fill={colors.primarySoft} /> : null}
@@ -79,9 +82,12 @@ export function TrendChart({ points, type = 'bar', seriesLabel, secondaryLabel, 
               {points.length <= 31 ? points.map((p, i) => <Circle key={p.key} cx={x(i)} cy={y(p.value)} r={3} fill={colors.primary} />) : null}
             </>
           )}
-          {points.map((p, i) => (i % every === 0 ? <SvgText key={p.key} x={x(i)} y={HEIGHT - 6} fontSize={11} fill={colors.textMuted} textAnchor="middle">{p.label}</SvgText> : null))}
-          {points.map((p, i) => <Rect key={`t${p.key}`} x={x(i) - slot / 2} y={0} width={slot} height={HEIGHT} fill="transparent" onPress={() => setSelected(p.key === selectedKey ? null : p.key)} />)}
+          {points.map((p, i) => (i % every === 0 ? <SvgText key={p.key} x={Math.min(x(i), width - 16)} y={HEIGHT - 6} fontSize={11} fontFamily={FONT} fill={colors.textMuted} textAnchor="middle">{p.label}</SvgText> : null))}
         </Svg>
+        <View style={styles.targets}>
+          {points.map((p) => <Pressable key={p.key} style={styles.target} accessibilityRole="button" accessibilityLabel={`${p.label}: ${format(p.value)}${secondaryLabel ? `, ${secondaryLabel} ${format(p.secondary ?? 0)}` : ''}`} onPress={() => setSelected(p.key === selectedKey ? null : p.key)} />)}
+        </View>
+        </View>
       ) : <View style={{ height: HEIGHT }} />}
     </View>
   );
@@ -122,6 +128,8 @@ const styles = StyleSheet.create({
   legend: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.md, alignItems: 'center', marginBottom: spacing.sm },
   legendItem: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   dot: { width: 10, height: 10, borderRadius: 5 },
+  targets: { position: 'absolute', top: 0, bottom: 0, left: LEFT, right: 0, flexDirection: 'row' },
+  target: { flex: 1 },
   shareRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   percent: { minWidth: 38, textAlign: 'right' },
   track: { height: 8, borderRadius: 4, backgroundColor: '#EEF1F6', overflow: 'hidden' },

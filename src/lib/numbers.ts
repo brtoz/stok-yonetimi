@@ -38,11 +38,18 @@ function parseScaled(input: string, decimals: number, loneDotIsThousands: boolea
   const dot = text.lastIndexOf('.');
   if (comma >= 0 && dot >= 0) {
     // Sonda gelen ayraç ondalıktır: 1.234,56 ve 1,234.56
-    text = comma > dot ? text.replace(/\./g, '').replace(',', '.') : text.replace(/,/g, '');
+    // Binlik grupları tam olmalı; "1.25,50" gibi bir yazım hatası başka bir tutara dönüşmesin.
+    if (comma > dot) {
+      if (!/^[+-]?\d+(\.\d{3})+,\d*$/.test(text)) return null;
+      text = text.replace(/\./g, '').replace(',', '.');
+    } else {
+      if (!/^[+-]?\d+(,\d{3})+\.\d*$/.test(text)) return null;
+      text = text.replace(/,/g, '');
+    }
   } else if (comma >= 0) {
     text = text.replace(',', '.');
   } else if (dot >= 0) {
-    const grouped = /^[+-]?\d{1,3}(\.\d{3})+$/.test(text);
+    const grouped = /^[+-]?[1-9]\d{0,2}(\.\d{3})+$/.test(text);
     if (grouped && (loneDotIsThousands || text.split('.').length > 2)) text = text.replace(/\./g, '');
   }
   if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(text)) return null;

@@ -2,7 +2,7 @@ import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 
 import { seedCategories } from '@/services/categories';
 
-import { createDb } from './createDb';
+import { createDb, type AppDb } from './createDb';
 import { migrate } from './schema';
 import type { Db, RawDriver } from './types';
 
@@ -30,7 +30,7 @@ export const expoDriver = (sqlite: SQLiteDatabase): RawDriver => ({
   all: <T>(sql: string, params: (string | number | null)[]) => sqlite.getAllAsync<T>(sql, params),
 });
 
-let current: { db: Db; sqlite: SQLiteDatabase } | null = null;
+let current: { db: AppDb; sqlite: SQLiteDatabase } | null = null;
 
 export async function openAppDatabase(): Promise<Db> {
   if (current) return current.db;
@@ -46,10 +46,11 @@ export async function openAppDatabase(): Promise<Db> {
   current = { db, sqlite };
   return db;
 }
-/** Yedekleme / geri yükleme için ham bağlantı. */
-export const getSqlite = (): SQLiteDatabase => {
+/** Yedekleme / geri yükleme için ham bağlantı; iş sürerken başka sorgu ya da transaction çalışmaz. */
+export const withSqlite = async <T>(job: (sqlite: SQLiteDatabase) => Promise<T>): Promise<T> => {
   if (!current) throw new Error('Veritabanı açık değil');
-  return current.sqlite;
+  const { db, sqlite } = current;
+  return db.exclusive(() => job(sqlite));
 };
 export const getDb = (): Db => {
   if (!current) throw new Error('Veritabanı açık değil');

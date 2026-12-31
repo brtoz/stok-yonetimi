@@ -1,5 +1,5 @@
 import type { Db } from '@/db/types';
-import { dayBounds, isDay, timeZoneLabel, toDay, type Day } from '@/lib/dates';
+import { dayBounds, isDay, timeZoneLabel, toDay, type Day, type DayRange } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { blankToNull } from '@/lib/text';
 
@@ -41,17 +41,41 @@ export interface DayClosing {
   data: DayEndData;
 }
 
-export async function getPosTotals(db: Db, day: Day): Promise<PosTotals | null> {
-  const row = (await db.get<PosTotals & { registers: number }>(
-    `SELECT COUNT(*) AS reportCount, COALESCE(SUM(report_type = 'register'),0) AS registers, COALESCE(SUM(total_amount),0) AS total,
-            COALESCE(SUM(cash_amount),0) AS cash, COALESCE(SUM(card_amount),0) AS card, COALESCE(SUM(other_amount),0) AS other,
-            COALESCE(SUM(refund_amount),0) AS refund FROM pos_reports WHERE report_day = ?`, [day]))!;
-  if (!row.reportCount) return null;
-  const { registers, ...totals } = row;
-  return { ...totals, coversAll: registers > 0 };
-}
+type TypeTotals = Omit<PosTotals, 'coversAll'> & { day: Day; report_type: 'pos' | 'register' };
 
-export const posDifference = (pos: PosTotals, summary: SalesSummary): number =>
+/**
+ * Kasa raporu kartlı satışları da içerir. Aynı günün kart raporu ona eklenmez;
+ * kartta büyük olan tutar bir kez sayılır, kasa raporunda kart yoksa kart raporundan tamamlanır.
+ */
+function combine(rows: TypeTotals[]): PosTotals | null {
+  const cards = rows.find((r) => r.report_type === 'pos');
+  const register = rows.find((r) => r.report_type === 'register');
+  if (!register) return cards ? { ...pick(cards), coversAll: false } : null;
+  if (!cards) return { ...pick(register), coversAll: true };
+  const card = register.card === 0 ? cards.card : Math.max(register.card, cards.card);
+  const extra = card - register.card;
+  // Yöntemi belirsiz kasa tutarı kartları zaten içeriyor olabilir.
+  const unknown = register.total - register.cash - register.card - register.other;
+  return {
+    reportCount: register.reportCount + cards.reportCount, coversAll: true, cash: register.cash, card, other: register.other,
+    total: register.total + (unknown > 0 ? Math.max(0, extra - unknown) : extra), refund: Math.max(register.refund, cards.refund),
+  };
+}
+const pick = ({ reportCount, total, cash, card, other, refund }: TypeTotals) => ({ reportCount, total, cash, card, other, refund });
+
+/** Raporu olan günlerin POS/kasa toplamları */
+export async function getPosTotalsByDay(db: Db, range: DayRange): Promise<Map<Day, PosTotals>> {
+  const rows = await db.all<TypeTotals>(
+    `SELECT report_day AS day, report_type, COUNT(*) AS reportCount, SUM(total_amount) AS total, SUM(cash_amount) AS cash,
+            SUM(card_amount) AS card, SUM(other_amount) AS other, SUM(refund_amount) AS refund
+       FROM pos_reports WHERE report_day BETWEEN ? AND ? GROUP BY report_day, report_type`, [range.from, range.to]);
+  const days = new Map<Day, PosTotals>();
+  for (const day of new Set(rows.map((r) => r.day))) days.set(day, combine(rows.filter((r) => r.day === day))!);
+  return days;
+}
+export const getPosTotals = async (db: Db, day: Day): Promise<PosTotals | null> => (await getPosTotalsByDay(db, { from: day, to: day })).get(day) ?? null;
+
+export const posDifference = (pos: PosTotals, summary: Pick<SalesSummary, 'groups'>): number =>
   pos.coversAll ? pos.total - (summary.groups.cash + summary.groups.card + summary.groups.other) : pos.card - summary.groups.card;
 
 /** Canlı gün sonu verisi (arşivlemeden). */

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { FlatList, Modal, Pressable, StyleSheet, Switch, Text, TextInput, View, type TextInputProps } from 'react-native';
+import { FlatList, KeyboardAvoidingView, Modal, Pressable, StyleSheet, Switch, Text, TextInput, View, type TextInputProps } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { addDays, endOfMonth, formatDay, fromDay, monthName, startOfMonth, startOfWeek, toDay, type Day } from '@/lib/dates';
@@ -7,6 +7,7 @@ import { searchKey } from '@/lib/text';
 import { colors, radius, spacing, TOUCH } from '@/theme';
 
 import { Button, Icon, IconButton, Txt } from './base';
+import { ToastHost } from './feedback';
 
 export function FieldShell({ label, error, hint, required, children }: { label?: string; error?: string | null; hint?: string; required?: boolean; children: ReactNode }) {
   return (
@@ -48,13 +49,14 @@ export const MoneyField = (props: FieldProps) => <Field keyboardType="decimal-pa
 export const QtyField = ({ unit, ...props }: FieldProps & { unit?: string }) => <Field keyboardType="decimal-pad" placeholder="0" suffix={unit} selectTextOnFocus {...props} />;
 
 export function SearchBar({ value, onChangeText, placeholder = 'Ara', onScan, autoFocus, onSubmit }: {
-  value: string; onChangeText: (text: string) => void; placeholder?: string; onScan?: () => void; autoFocus?: boolean; onSubmit?: () => void;
+  value: string; onChangeText: (text: string) => void; placeholder?: string; onScan?: () => void; autoFocus?: boolean; /** Yazılan son metin; art arda okutan barkod okuyucular için alan odakta kalır. */
+  onSubmit?: (text: string) => void;
 }) {
   return (
     <View style={styles.input}>
       <Icon name="search" size={20} color={colors.textMuted} />
       <TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor="#9CA3AF" autoCorrect={false} autoCapitalize="none"
-        autoFocus={autoFocus} returnKeyType="search" onSubmitEditing={onSubmit} accessibilityLabel={placeholder} style={styles.textInput} />
+        autoFocus={autoFocus} returnKeyType="search" onSubmitEditing={(e) => onSubmit?.(e.nativeEvent.text)} blurOnSubmit={!onSubmit} accessibilityLabel={placeholder} style={styles.textInput} />
       {value ? <IconButton name="close-circle" label="Aramayı temizle" color={colors.textMuted} onPress={() => onChangeText('')} /> : null}
       {onScan ? <IconButton name="barcode-outline" label="Barkod tara" color={colors.primary} onPress={onScan} /> : null}
     </View>
@@ -66,7 +68,7 @@ export function Sheet({ visible, onClose, title, children, full }: { visible: bo
   const insets = useSafeAreaInsets();
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
-      <View style={styles.sheetRoot}>
+      <KeyboardAvoidingView behavior="padding" style={styles.sheetRoot}>
         <Pressable style={styles.backdrop} onPress={onClose} accessibilityLabel="Kapat" />
         <View style={[styles.sheet, full && { height: '88%' }, { paddingBottom: insets.bottom + spacing.lg }]}>
           <View style={styles.sheetHeader}>
@@ -75,7 +77,8 @@ export function Sheet({ visible, onClose, title, children, full }: { visible: bo
           </View>
           {children}
         </View>
-      </View>
+        <ToastHost active={visible} />
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -179,7 +182,7 @@ const styles = StyleSheet.create({
   input: { minHeight: TOUCH + 2, flexDirection: 'row', alignItems: 'center', gap: spacing.sm, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, paddingHorizontal: 14 },
   focused: { borderColor: colors.primary },
   invalid: { borderColor: colors.danger },
-  textInput: { flex: 1, minWidth: 0, fontSize: 16, color: colors.text, paddingVertical: 12, outlineWidth: 0 },
+  textInput: { flex: 1, minWidth: 0, fontSize: 16, color: colors.text, paddingVertical: 12, outlineStyle: 'solid', outlineWidth: 0 },
   multiline: { minHeight: 84, textAlignVertical: 'top' },
   sheetRoot: { flex: 1, justifyContent: 'flex-end' },
   backdrop: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(17,24,39,0.45)' },

@@ -52,6 +52,9 @@ export function assertQuantity(quantity: number, unit: string, name: string): vo
   if (!isFractional(unit) && quantity % QTY !== 0) throw new AppError(`${name}: ${unit} birimi için tam sayı girin.`);
 }
 
+/** Parti tüketim sırası: geri gelen mal, kalanlardan önce alınmış olduğu için sıranın başına döner. */
+export const BATCH_ORDER = "(m.movement_type IN ('sale_cancel','return_in')) DESC, b.id";
+
 /**
  * Stoku değiştiren TEK yer. Hareket kaydı, ürünün stok miktarı, ortalama
  * maliyeti ve FIFO partileri birlikte güncellenir; mutlaka `db.tx` içinde çağrılmalıdır.
@@ -69,6 +72,7 @@ export async function applyMovement(tx: Db, input: MovementInput) {
   const stock = product.stock_quantity;
   const newStock = stock + quantity;
   const fallbackCost = product.avg_cost_x100 || product.purchase_price * 100;
+  const settings = await getSettings(tx);
   let average = product.avg_cost_x100;
   let unitCost: number;
   let total: number;
@@ -79,7 +83,6 @@ export async function applyMovement(tx: Db, input: MovementInput) {
     average = stock <= 0 ? unitCost : Math.round((stock * average + quantity * unitCost) / newStock);
   } else {
     const out = -quantity;
-    const settings = await getSettings(tx);
     if (newStock < 0 && !settings.allowNegativeStock) {
       throw new AppError(
         `${product.name}: yetersiz stok (mevcut ${formatQty(stock, product.unit)}, istenen ${formatQty(out, product.unit)}).`,
@@ -91,7 +94,7 @@ export async function applyMovement(tx: Db, input: MovementInput) {
       `SELECT b.id, b.remaining, b.unit_cost_x100 FROM product_batches b
          LEFT JOIN stock_movements m ON m.id = b.movement_id
         WHERE b.product_id = ? AND b.remaining > 0
-        ORDER BY (m.reference_type = 'purchase' AND m.reference_id = ?) DESC, b.id`,
+        ORDER BY (m.reference_type = 'purchase' AND m.reference_id = ?) DESC, ${BATCH_ORDER}`,
       [productId, input.preferPurchaseId ?? -1],
     );
     let left = out;
@@ -134,6 +137,12 @@ export async function applyMovement(tx: Db, input: MovementInput) {
       'INSERT INTO product_batches (product_id, movement_id, quantity, remaining, unit_cost_x100, created_at) VALUES (?,?,?,?,?,?)',
       [productId, movementId, quantity, remaining, unitCost, now],
     );
+  }
+  if (settings.costMethod === 'fifo' && newStock > 0) {
+    // FIFO'da çıkış en eski partiden olur; stok değeri kalan partilerin kendi maliyetidir.
+    await tx.run(
+      `UPDATE products SET avg_cost_x100 = (SELECT CAST(ROUND(SUM(1.0 * remaining * unit_cost_x100) / SUM(remaining)) AS INTEGER)
+         FROM product_batches WHERE product_id = products.id AND remaining > 0) WHERE id = ?`, [productId]);
   }
   return { movementId, unitCostX100: unitCost, costTotal: total, stockAfter: newStock };
 }

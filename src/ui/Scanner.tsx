@@ -1,13 +1,14 @@
 import { CameraView, useCameraPermissions, type BarcodeType } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
-import { useRef, useState } from 'react';
-import { KeyboardAvoidingView, Linking, Modal, StyleSheet, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { AppState, KeyboardAvoidingView, Linking, Modal, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { normalizeBarcode } from '@/lib/barcode';
 import { colors, radius, spacing } from '@/theme';
 
 import { Button, IconButton, Txt } from './base';
+import { ToastHost } from './feedback';
 import { Field } from './form';
 
 const TYPES: BarcodeType[] = ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'qr'];
@@ -25,7 +26,12 @@ interface ScannerProps {
 /** Kamera + elle giriş. Aynı barkod sürekli modda 1,5 sn içinde ikinci kez okunmaz. */
 export function Scanner({ onScan, onClose, continuous, status }: ScannerProps) {
   const insets = useSafeAreaInsets();
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission, getPermission] = useCameraPermissions();
+  // İzin telefon ayarlarından verilip dönülünce kamera kendiliğinden açılır.
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => { if (state === 'active') void getPermission(); });
+    return () => subscription.remove();
+  }, [getPermission]);
   const [torch, setTorch] = useState(false);
   const [manual, setManual] = useState('');
   const last = useRef({ code: '', at: 0 });
@@ -84,6 +90,7 @@ export function Scanner({ onScan, onClose, continuous, status }: ScannerProps) {
 export const ScannerModal = ({ visible, ...props }: ScannerProps & { visible: boolean }) => (
   <Modal visible={visible} animationType="slide" onRequestClose={props.onClose} statusBarTranslucent navigationBarTranslucent>
     {visible ? <Scanner {...props} /> : null}
+    <ToastHost active={visible} />
   </Modal>
 );
 

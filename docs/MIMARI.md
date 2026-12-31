@@ -28,3 +28,6 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 - **Tekrar satılamayan iade** stoğa dönmez; maliyeti zarar olarak kârdan düşer.
 - **Raporlar** yalnızca `sale_facts` ve `payment_facts` görünümlerinden hesaplanır.
 - **Gün sonu** arşivdir: o anki rakamların kopyasını saklar, aynı gün tekrar alınırsa yeni revizyon açılır.
+- **FIFO'da geri gelen mal** (satış iptali, iade) sıranın başına döner; ortalama maliyet alanı kalan partilerin değerini gösterir.
+- **Alış satırının toplamı** faturadaki tutardır; birim fiyat ondan kuruşa yuvarlanabilir. Alış iptalinde fiyat, geçerli son alışa ya da daha sonra elle girilen fiyata döner.
+- **Kasa raporu kartı da kapsar.** Aynı gün kart (POS) raporu da varsa kart tutarı toplamda bir kez sayılır.

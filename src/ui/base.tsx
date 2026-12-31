@@ -1,5 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import type { ComponentProps, ReactNode } from 'react';
+import { HeaderHeightContext } from 'expo-router/react-navigation';
+import { use, type ComponentProps, type ReactNode } from 'react';
 import {
   ActivityIndicator, KeyboardAvoidingView, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View,
   type StyleProp, type TextProps, type TextStyle, type ViewStyle,
@@ -17,6 +18,9 @@ export function Txt({ variant = 'body', color, style, ...props }: TextProps & { 
   return <Text {...props} style={[typography[variant], color ? { color } : null, style]} />;
 }
 
+/** Tutar kesilmesin diye yazı boyutunu metin uzunluğuna göre küçültür (`adjustsFontSizeToFit` web'de çalışmaz). */
+export const fitFont = (text: string, base: number, width: number) => ({ fontSize: Math.max(10, Math.min(base, Math.floor(width / (text.length * 0.58)))) });
+
 interface ScreenProps {
   children: ReactNode;
   /** Alta sabitlenen eylem alanı (Kaydet düğmesi vb.) */
@@ -31,9 +35,13 @@ interface ScreenProps {
 }
 export function Screen({ children, footer, scroll = true, topInset, onRefresh, refreshing = false, contentStyle }: ScreenProps) {
   const insets = useSafeAreaInsets();
+  // Klavye konumu pencereye göre gelir; ekran ise başlığın altından başlar. Fark verilmezse başlık kadar alan klavyenin altında kalır.
+  const headerHeight = use(HeaderHeightContext) ?? 0;
   const top = topInset ? { paddingTop: insets.top + spacing.sm } : null;
+  // Sekmelerde alt boşluğu sekme çubuğu, alt alanı olan ekranda o alan karşılar.
+  const bottom = !footer && !topInset ? { paddingBottom: insets.bottom } : null;
   return (
-    <KeyboardAvoidingView behavior="padding" style={styles.screen}>
+    <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={headerHeight} style={styles.screen}>
       {scroll ? (
         <ScrollView
           contentContainerStyle={[styles.content, top, { paddingBottom: spacing.xl + (footer ? 0 : insets.bottom) }, contentStyle]}
@@ -42,7 +50,7 @@ export function Screen({ children, footer, scroll = true, topInset, onRefresh, r
           {children}
         </ScrollView>
       ) : (
-        <View style={[styles.fill, top, contentStyle]}>{children}</View>
+        <View style={[styles.fill, top, bottom, contentStyle]}>{children}</View>
       )}
       {footer ? <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, spacing.md) }]}>{footer}</View> : null}
     </KeyboardAvoidingView>
@@ -89,7 +97,7 @@ export function Button({ title, onPress, icon, kind = 'primary', loading, disabl
       {loading ? <ActivityIndicator color={fg} /> : (
         <>
           {icon ? <Icon name={icon} size={20} color={fg} /> : null}
-          <Text style={[styles.buttonText, { color: fg }]} numberOfLines={1}>{title}</Text>
+          <Text style={[styles.buttonText, { color: fg }]} numberOfLines={2}>{title}</Text>
         </>
       )}
     </Pressable>
@@ -150,7 +158,7 @@ export function StatCard({ label, value, icon, tone = 'primary', hint, onPress }
   return (
     <Card style={styles.stat} onPress={onPress} accessibilityLabel={`${label}: ${value}`}>
       <View style={[styles.statIcon, { backgroundColor: toneColors[tone].bg }]}><Icon name={icon} size={20} color={toneColors[tone].fg} /></View>
-      <Txt variant="value" numberOfLines={1} adjustsFontSizeToFit>{value}</Txt>
+      <Txt variant="value" numberOfLines={1} adjustsFontSizeToFit style={fitFont(value, 20, 126)}>{value}</Txt>
       <Txt variant="small">{label}</Txt>
       {hint ? <Txt variant="small">{hint}</Txt> : null}
     </Card>
@@ -232,12 +240,12 @@ const styles = StyleSheet.create({
   disabled: { opacity: 0.45 },
   section: { gap: spacing.sm },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  button: { minHeight: TOUCH, borderRadius: radius.md, paddingHorizontal: spacing.lg, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.sm },
+  button: { minHeight: TOUCH, borderRadius: radius.md, paddingHorizontal: spacing.md, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.sm },
   primary: { backgroundColor: colors.primary },
   secondary: { backgroundColor: colors.primarySoft },
   danger: { backgroundColor: colors.dangerSoft },
   ghost: { backgroundColor: 'transparent' },
-  buttonText: { fontSize: 16, fontWeight: '600', flexShrink: 1 },
+  buttonText: { fontSize: 16, fontWeight: '600', flexShrink: 1, textAlign: 'center' },
   iconButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderRadius: radius.full },
   badge: { alignSelf: 'flex-start', paddingHorizontal: 9, paddingVertical: 3, borderRadius: radius.full },
   badgeText: { fontSize: 12, fontWeight: '600' },

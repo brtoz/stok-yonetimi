@@ -36,7 +36,7 @@ export function ProductRow({ product, onPress, price = 'sale' }: { product: Prod
       <ProductImage product={product} size={48} />
       <View style={{ flex: 1 }}>
         <Txt variant="strong" numberOfLines={1}>{product.name}</Txt>
-        <Txt variant="small" numberOfLines={1}>{product.barcode ?? 'Barkodsuz'} · Stok {formatQty(product.stock_quantity, product.unit)}</Txt>
+        <Txt variant="small" numberOfLines={1}>Stok {formatQty(product.stock_quantity, product.unit)} · {product.barcode ?? 'Barkodsuz'}</Txt>
       </View>
       <Txt variant="strong" color={colors.primary}>{formatMoney(price === 'sale' ? effectivePrice(product) : product.purchase_price)}</Txt>
     </Pressable>

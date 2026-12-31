@@ -1,11 +1,11 @@
 import type { Db, SqlValue } from '@/db/types';
 import { isDay, toDay, type Day, type DayRange } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
-import { lineTotal } from '@/lib/numbers';
+import { lineTotal, QTY } from '@/lib/numbers';
 import { blankToNull } from '@/lib/text';
 
 import type { PaymentMethod } from './domain';
-import { recordPrice } from './products';
+import { MANUAL_PRICE_SOURCES, recordPrice } from './products';
 import { applyMovement } from './stock';
 
 export type PaymentState = 'paid' | 'partial' | 'unpaid';
@@ -41,7 +41,8 @@ export const paymentState = (p: Pick<Purchase, 'total_amount' | 'paid_amount'>):
   p.paid_amount >= p.total_amount ? 'paid' : p.paid_amount > 0 ? 'partial' : 'unpaid';
 
 export interface PurchaseInput {
-  items: { productId: number; quantity: number; unitPrice: number }[];
+  /** `totalPrice`: faturadaki satır toplamı; birim fiyat kuruşa yuvarlandığında tutar buradan alınır. */
+  items: { productId: number; quantity: number; unitPrice: number; totalPrice?: number }[];
   supplierId?: number | null;
   invoiceNumber?: string;
   paymentMethod: PaymentMethod;
@@ -51,13 +52,23 @@ export interface PurchaseInput {
   description?: string;
 }
 
+const itemTotal = (i: PurchaseInput['items'][number]): number => i.totalPrice ?? lineTotal(i.quantity, i.unitPrice);
+/** Alışta ve iptalinde aynı birim maliyet kullanılır. */
+const unitCostX100 = (quantity: number, unitPrice: number, total: number): number =>
+  total === lineTotal(quantity, unitPrice) ? unitPrice * 100 : Math.round((total * QTY * 100) / quantity);
+
 export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
   return db.tx(async (tx) => {
     if (!input.items.length) throw new AppError('Alışa en az bir ürün ekleyin.');
     if (input.items.some((i) => !Number.isSafeInteger(i.unitPrice) || i.unitPrice < 0)) throw new AppError('Birim alış fiyatı geçersiz.');
+    // Birim fiyat en çok yarım kuruş yuvarlanır; toplam bundan fazla sapamaz.
+    if (input.items.some((i) => i.totalPrice !== undefined
+      && (!Number.isSafeInteger(i.totalPrice) || Math.abs(i.totalPrice * QTY - i.quantity * i.unitPrice) > i.quantity / 2 + QTY / 2))) {
+      throw new AppError('Satır toplamı miktar ve birim fiyatla uyuşmuyor.');
+    }
     const day = input.day ?? toDay();
     if (!isDay(day) || day > toDay()) throw new AppError('Alış tarihi bugünden ileri olamaz.');
-    const total = input.items.reduce((sum, i) => sum + lineTotal(i.quantity, i.unitPrice), 0);
+    const total = input.items.reduce((sum, i) => sum + itemTotal(i), 0);
     const paid = input.paidAmount ?? total;
     if (!Number.isSafeInteger(paid) || paid < 0 || paid > total) throw new AppError('Ödenen tutar 0 ile toplam tutar arasında olmalıdır.');
     const invoice = blankToNull(input.invoiceNumber);
@@ -74,13 +85,18 @@ export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
     );
     for (const item of input.items) {
       await applyMovement(tx, {
-        productId: item.productId, type: 'purchase', quantity: item.quantity, unitCostX100: item.unitPrice * 100,
+        productId: item.productId, type: 'purchase', quantity: item.quantity, unitCostX100: unitCostX100(item.quantity, item.unitPrice, itemTotal(item)),
         referenceType: 'purchase', referenceId: id,
       });
       const product = (await tx.get<{ name: string; purchase_price: number }>('SELECT name, purchase_price FROM products WHERE id = ?', [item.productId]))!;
       await tx.run('INSERT INTO purchase_items (purchase_id, product_id, product_name, quantity, unit_price, total_price) VALUES (?,?,?,?,?,?)', [
-        id, item.productId, product.name, item.quantity, item.unitPrice, lineTotal(item.quantity, item.unitPrice),
+        id, item.productId, product.name, item.quantity, item.unitPrice, itemTotal(item),
       ]);
+      // Geç girilen eski tarihli fatura, daha yeni bir alışın fiyatını ezmez.
+      const newer = await tx.get(
+        `SELECT 1 AS x FROM purchase_items i JOIN purchases p ON p.id = i.purchase_id
+          WHERE i.product_id = ? AND p.status = 'completed' AND p.purchase_day > ? LIMIT 1`, [item.productId, day]);
+      if (newer) continue;
       await recordPrice(tx, item.productId, 'purchase', product.purchase_price, item.unitPrice, `Alış #${id}`);
       await tx.run('UPDATE products SET purchase_price = ?, updated_at = ? WHERE id = ?', [item.unitPrice, Date.now(), item.productId]);
     }
@@ -102,21 +118,25 @@ export function cancelPurchase(db: Db, id: number): Promise<void> {
         throw new AppError(`${item.product_name}: alınan miktarın bir kısmı stoktan çıkmış, alış iptal edilemez.`, 'insufficient_stock');
       }
       await applyMovement(tx, {
-        productId: item.product_id, type: 'return_out', quantity: -item.quantity, unitCostX100: item.unit_price * 100,
+        productId: item.product_id, type: 'return_out', quantity: -item.quantity, unitCostX100: unitCostX100(item.quantity, item.unit_price, item.total_price),
         referenceType: 'purchase_cancel', referenceId: id, preferPurchaseId: id, description: `Alış #${id} iptali`,
       });
     }
     const now = Date.now();
     await tx.run("UPDATE purchases SET status = 'cancelled', cancelled_at = ?, cancelled_day = ? WHERE id = ?", [now, toDay(now), id]);
-    // Son alış fiyatı, geçerli kalan en son alışa döner.
+    // Alış fiyatı, geçerli kalan son alışa ya da ondan sonra elle girilen fiyata döner.
     for (const productId of new Set(items.map((i) => i.product_id))) {
-      const last = await tx.get<{ unit_price: number }>(
-        `SELECT i.unit_price FROM purchase_items i JOIN purchases p ON p.id = i.purchase_id
-          WHERE i.product_id = ? AND p.status = 'completed' ORDER BY i.id DESC LIMIT 1`, [productId]);
-      if (!last) continue;
-      const product = (await tx.get<{ purchase_price: number }>('SELECT purchase_price FROM products WHERE id = ?', [productId]))!;
-      await recordPrice(tx, productId, 'purchase', product.purchase_price, last.unit_price, `Alış #${id} iptali`);
-      await tx.run('UPDATE products SET purchase_price = ? WHERE id = ?', [last.unit_price, productId]);
+      const last = await tx.get<{ price: number; at: number }>(
+        `SELECT i.unit_price AS price, p.created_at AS at FROM purchase_items i JOIN purchases p ON p.id = i.purchase_id
+          WHERE i.product_id = ? AND p.status = 'completed' ORDER BY p.purchase_day DESC, i.id DESC LIMIT 1`, [productId]);
+      const manual = await tx.get<{ price: number; at: number }>(
+        `SELECT new_price AS price, created_at AS at FROM price_history
+          WHERE product_id = ? AND kind = 'purchase' AND source IN (?, ?) ORDER BY id DESC LIMIT 1`, [productId, ...MANUAL_PRICE_SOURCES]);
+      const product = (await tx.get<{ purchase_price: number; stock_quantity: number }>('SELECT purchase_price, stock_quantity FROM products WHERE id = ?', [productId]))!;
+      const price = (last && manual ? (manual.at > last.at ? manual : last) : (last ?? manual))?.price ?? product.purchase_price;
+      await recordPrice(tx, productId, 'purchase', product.purchase_price, price, `Alış #${id} iptali`);
+      await tx.run('UPDATE products SET purchase_price = ? WHERE id = ?', [price, productId]);
+      if (product.stock_quantity <= 0) await tx.run('UPDATE products SET avg_cost_x100 = ? WHERE id = ?', [price * 100, productId]);
     }
   });
 }
@@ -136,9 +156,8 @@ const SELECT = `SELECT p.*, s.name AS supplier_name,
    (SELECT group_concat(product_name, ', ') FROM purchase_items i WHERE i.purchase_id = p.id) AS item_names
   FROM purchases p LEFT JOIN suppliers s ON s.id = p.supplier_id`;
 
-export function listPurchases(
-  db: Db, filter: { range?: DayRange; supplierId?: number; limit?: number; offset?: number } = {},
-): Promise<Purchase[]> {
+export interface PurchaseFilter { range?: DayRange; supplierId?: number }
+function purchaseWhere(filter: PurchaseFilter) {
   const where = ['1 = 1'];
   const params: SqlValue[] = [];
   if (filter.range) {
@@ -149,9 +168,22 @@ export function listPurchases(
     where.push('p.supplier_id = ?');
     params.push(filter.supplierId);
   }
-  return db.all<Purchase>(`${SELECT} WHERE ${where.join(' AND ')} ORDER BY p.purchase_day DESC, p.id DESC LIMIT ? OFFSET ?`, [
+  return { sql: where.join(' AND '), params };
+}
+
+export function listPurchases(db: Db, filter: PurchaseFilter & { limit?: number; offset?: number } = {}): Promise<Purchase[]> {
+  const { sql, params } = purchaseWhere(filter);
+  return db.all<Purchase>(`${SELECT} WHERE ${sql} ORDER BY p.purchase_day DESC, p.id DESC LIMIT ? OFFSET ?`, [
     ...params, filter.limit ?? 100, filter.offset ?? 0,
   ]);
+}
+/** Filtreye uyan bütün alışların adedi, toplamı ve kalan borcu (iptal edilenler tutara girmez). */
+export async function summarizePurchases(db: Db, filter: PurchaseFilter = {}): Promise<{ count: number; total: number; unpaid: number }> {
+  const { sql, params } = purchaseWhere(filter);
+  return (await db.get<{ count: number; total: number; unpaid: number }>(
+    `SELECT COUNT(*) AS count, COALESCE(SUM(CASE WHEN p.status = 'completed' THEN p.total_amount END),0) AS total,
+            COALESCE(SUM(CASE WHEN p.status = 'completed' THEN p.total_amount - p.paid_amount END),0) AS unpaid
+       FROM purchases p WHERE ${sql}`, params))!;
 }
 export const getPurchase = (db: Db, id: number) => db.get<Purchase>(`${SELECT} WHERE p.id = ?`, [id]);
 export const getPurchaseItems = (db: Db, id: number) =>

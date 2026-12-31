@@ -12,7 +12,8 @@ const PROFIT: Record<Settings['profitVat'], string> = {
   included: '(f.revenue - f.cost)',
   excluded: 'CAST(ROUND((f.revenue - f.cost) * 10000.0 / (10000 + f.vat_rate)) AS INTEGER)',
 };
-const profitSql = async (db: Db) => PROFIT[(await getSettings(db)).profitVat];
+/** `sale_facts f` satırının kârı; KDV tercihi ayarlardan gelir. */
+export const profitSql = async (db: Db) => PROFIT[(await getSettings(db)).profitVat];
 
 export interface SalesSummary {
   /** Aralıkta yapılan satışların toplamı (indirim düşülmüş, iade/iptal düşülmemiş) */

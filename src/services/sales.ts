@@ -1,8 +1,9 @@
 import type { Db, SqlValue } from '@/db/types';
+import { normalizeBarcode } from '@/lib/barcode';
 import { toDay, type Day, type DayRange } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { allocate, formatMoney, formatQty, lineTotal } from '@/lib/numbers';
-import { blankToNull, likePattern } from '@/lib/text';
+import { blankToNull, likePattern, searchKey } from '@/lib/text';
 
 import type { PaymentMethod, SaleStatus } from './domain';
 import { applyMovement } from './stock';
@@ -207,9 +208,16 @@ const SELECT = `SELECT s.*,
    (SELECT COALESCE(SUM(total_amount),0) FROM sale_returns r WHERE r.sale_id = s.id) AS returned_amount
   FROM sales s`;
 
-export function listSales(
-  db: Db, filter: { range?: DayRange; status?: SaleStatus; search?: string; productId?: number; limit?: number; offset?: number } = {},
-): Promise<Sale[]> {
+export interface SaleFilter {
+  range?: DayRange;
+  status?: SaleStatus;
+  /** Yalnızca iade alınabilecek satışlar */
+  returnable?: boolean;
+  /** İşlem no, ürün adı, barkod veya POS slip no */
+  search?: string;
+  productId?: number;
+}
+function saleWhere(filter: SaleFilter) {
   const where = ['1 = 1'];
   const params: SqlValue[] = [];
   if (filter.range) {
@@ -220,15 +228,33 @@ export function listSales(
     where.push('s.status = ?');
     params.push(filter.status);
   }
+  if (filter.returnable) where.push("s.status IN ('completed','partially_returned')");
   if (filter.productId) {
     where.push('EXISTS (SELECT 1 FROM sale_items i WHERE i.sale_id = s.id AND i.product_id = ?)');
     params.push(filter.productId);
   }
-  if (filter.search?.trim()) {
-    where.push("s.transaction_number LIKE ? ESCAPE '\\'");
-    params.push(likePattern(filter.search.trim()));
+  const search = filter.search?.trim();
+  if (search) {
+    where.push(`(s.transaction_number LIKE ? ESCAPE '\\'
+      OR EXISTS (SELECT 1 FROM sale_payments p WHERE p.sale_id = s.id AND p.payment_reference LIKE ? ESCAPE '\\')
+      OR EXISTS (SELECT 1 FROM sale_items i JOIN products p ON p.id = i.product_id WHERE i.sale_id = s.id
+           AND (p.search_name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM product_barcodes b WHERE b.product_id = p.id AND b.barcode = ?))))`);
+    params.push(likePattern(search), likePattern(search), likePattern(searchKey(search)), normalizeBarcode(search));
   }
-  return db.all<Sale>(`${SELECT} WHERE ${where.join(' AND ')} ORDER BY s.id DESC LIMIT ? OFFSET ?`, [...params, filter.limit ?? 100, filter.offset ?? 0]);
+  return { sql: where.join(' AND '), params };
+}
+
+export function listSales(db: Db, filter: SaleFilter & { limit?: number; offset?: number } = {}): Promise<Sale[]> {
+  const { sql, params } = saleWhere(filter);
+  return db.all<Sale>(`${SELECT} WHERE ${sql} ORDER BY s.id DESC LIMIT ? OFFSET ?`, [...params, filter.limit ?? 100, filter.offset ?? 0]);
+}
+/** Filtreye uyan bütün satışların adedi ve net tutarı (iptal edilenler ve iadeler düşülmüş). */
+export async function summarizeSales(db: Db, filter: SaleFilter = {}): Promise<{ count: number; total: number }> {
+  const { sql, params } = saleWhere(filter);
+  return (await db.get<{ count: number; total: number }>(
+    `SELECT COUNT(*) AS count, COALESCE(SUM(CASE WHEN s.status = 'cancelled' THEN 0
+        ELSE s.total_amount - (SELECT COALESCE(SUM(r.total_amount),0) FROM sale_returns r WHERE r.sale_id = s.id) END),0) AS total
+       FROM sales s WHERE ${sql}`, params))!;
 }
 export const getSale = (db: Db, id: number) => db.get<Sale>(`${SELECT} WHERE s.id = ?`, [id]);
 export const getSaleItems = (db: Db, id: number) =>

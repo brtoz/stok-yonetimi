@@ -1,0 +1,473 @@
+import type { Db } from '@/db/types';
+import { addDays, formatDay, formatDayShort, formatRange, fromDay, monthName, startOfWeek, timeZoneLabel, toDay, type DayRange } from '@/lib/dates';
+import { costTotal, formatMoney, formatPercent, formatQty, lineTotal } from '@/lib/numbers';
+import { searchKey } from '@/lib/text';
+import { MOVEMENT_LABELS, PAYMENT_LABELS, PAYMENT_METHODS, STOCK_STATUS_LABELS, stockStatus } from '@/services/domain';
+import { effectivePrice, listProducts } from '@/services/products';
+import { listPurchases, PAYMENT_STATE_LABELS, paymentState } from '@/services/purchases';
+import {
+  getCategorySales, getProductSales, getSalesSeries, getSalesSummary, getStockReport, getStockSeries,
+  type Bucket, type CategorySalesRow, type ProductSalesRow, type SalesSummary,
+} from '@/services/reports';
+import { listReturns } from '@/services/sales';
+import { getSettings, methodNote } from '@/services/settings';
+
+import { reportTitle, type ReportType } from './catalog';
+import {
+  getCancelledSales, getGroupSales, getMovementTotals, getNetOfVat, getPosDays, getPurchasedProducts, getStockByUnit, unitTotals,
+} from './queries';
+import { sumOf, table, type ReportChart, type ReportResult, type ReportStat, type ReportTable } from './types';
+
+export type ProductOrder = 'revenue' | 'best' | 'worst';
+
+export const fileName = (title: string, range: DayRange) =>
+  `${searchKey(title).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${range.from}${range.to === range.from ? '' : `_${range.to}`}`;
+
+const dayCount = (range: DayRange) => Math.round((fromDay(range.to).getTime() - fromDay(range.from).getTime()) / 864e5) + 1;
+const bucketFor = (range: DayRange): Bucket => (dayCount(range) <= 31 ? 'day' : dayCount(range) <= 120 ? 'week' : 'month');
+const BUCKET_TITLES: Record<Bucket, string> = { day: 'Günlük', week: 'Haftalık', month: 'Aylık' };
+/** Dilimin aralıkla kesişen günleri: haftalık dökümde ilk ve son hafta eksik olabilir. */
+function bucketName(key: string, bucket: Bucket, range: DayRange): string {
+  if (bucket === 'day') return formatDayShort(key);
+  if (bucket === 'month') return `${monthName(fromDay(key).getMonth())} ${key.slice(0, 4)}`;
+  const end = addDays(key, 6);
+  return formatRange({ from: key < range.from ? range.from : key, to: end > range.to ? range.to : end });
+}
+
+export const totalQuantity = (products: Pick<ProductSalesRow, 'unit' | 'quantity'>[]) => unitTotals(products);
+
+export const salesStats = (s: SalesSummary, products: Pick<ProductSalesRow, 'unit' | 'quantity'>[]): ReportStat[] => [
+  { label: 'Net ciro', type: 'money', value: s.netSales, icon: 'cash-outline' },
+  { label: 'Brüt kâr', type: 'money', value: s.grossProfit, icon: 'trending-up-outline', tone: s.grossProfit < 0 ? 'danger' : 'success' },
+  { label: 'Satış işlemi', type: 'int', value: s.saleCount, icon: 'receipt-outline' },
+  { label: 'Kâr marjı', type: 'percent', value: s.margin, icon: 'pie-chart-outline', tone: 'success' },
+  { label: 'Satılan miktar', type: 'text', value: totalQuantity(products) },
+  { label: 'Toplam satış', type: 'money', value: s.grossSales },
+  { label: 'İptaller', type: 'money', value: -s.cancelTotal || 0 },
+  { label: 'İadeler', type: 'money', value: -s.returnTotal || 0 },
+  { label: 'Yapılan indirim', type: 'money', value: s.discountTotal },
+  { label: 'Satılan malın maliyeti', type: 'money', value: s.cost },
+  { label: 'Alışlar', type: 'money', value: s.purchaseTotal },
+];
+
+export const paymentTable = (s: SalesSummary): ReportTable =>
+  table({
+    title: 'Tahsilat',
+    items: [...PAYMENT_METHODS],
+    columns: [
+      { label: 'Ödeme yöntemi', type: 'text', get: (m) => PAYMENT_LABELS[m], total: 'Toplam' },
+      { label: 'Net tahsilat', type: 'money', get: (m) => s.payments[m], total: s.groups.cash + s.groups.card + s.groups.other },
+    ],
+    note: 'İade ve iptaller düşülmüştür.',
+    view: (m) => ({ key: m, title: PAYMENT_LABELS[m], value: formatMoney(s.payments[m]) }),
+  });
+
+export const productTable = (products: ProductSalesRow[], title = 'Ürünlere göre'): ReportTable =>
+  table({
+    title,
+    items: products,
+    columns: [
+      { label: 'Ürün', type: 'text', get: (p) => p.name, total: 'Toplam' },
+      { label: 'Barkod', type: 'text', get: (p) => p.barcode },
+      { label: 'Miktar', type: 'qty', get: (p) => p.quantity },
+      { label: 'Birim', type: 'text', get: (p) => p.unit },
+      { label: 'Ort. birim fiyat', type: 'money', get: (p) => p.average_price },
+      { label: 'Net satış', type: 'money', get: (p) => p.revenue, total: sumOf(products, (p) => p.revenue) },
+      { label: 'Maliyet', type: 'money', get: (p) => p.cost, total: sumOf(products, (p) => p.cost) },
+      { label: 'Brüt kâr', type: 'money', get: (p) => p.profit, total: sumOf(products, (p) => p.profit) },
+    ],
+    view: (p) => ({
+      key: String(p.product_id), title: p.name, value: formatMoney(p.revenue), href: `/product/${p.product_id}`,
+      subtitle: p.quantity === 0 && p.revenue === 0 ? 'Satış yok' : `${formatQty(p.quantity, p.unit)} × ${formatMoney(p.average_price)} · Maliyet ${formatMoney(p.cost)} · Kâr ${formatMoney(p.profit)}`,
+    }),
+  });
+
+export const categoryTable = (categories: CategorySalesRow[]): ReportTable => {
+  const total = sumOf(categories, (c) => c.revenue);
+  return table({
+    title: 'Kategorilere göre',
+    items: categories,
+    columns: [
+      { label: 'Kategori', type: 'text', get: (c) => c.name, total: 'Toplam' },
+      { label: 'Net satış', type: 'money', get: (c) => c.revenue, total },
+      { label: 'Pay', type: 'percent', get: (c) => (total > 0 && c.revenue >= 0 ? (c.revenue / total) * 100 : null) },
+      { label: 'Brüt kâr', type: 'money', get: (c) => c.profit, total: sumOf(categories, (c) => c.profit) },
+    ],
+    view: (c) => ({ key: String(c.category_id), title: c.name, subtitle: `Kâr ${formatMoney(c.profit)}`, value: formatMoney(c.revenue) }),
+  });
+};
+export const categoryChart = (categories: CategorySalesRow[]): ReportChart[] =>
+  categories.length ? [{ kind: 'share', title: 'Kategori dağılımı', items: categories.map((c) => ({ key: String(c.category_id), label: c.name, value: c.revenue, color: c.color })) }] : [];
+
+const NO_SALES = { title: 'Bu dönemde satış yok', message: 'Başka bir dönem seçin ya da yeni bir satış kaydedin.' };
+
+export async function loadReport(db: Db, type: ReportType, range: DayRange, order: ProductOrder): Promise<ReportResult> {
+  const settings = await getSettings(db);
+  const createdAt = Date.now();
+  const title = reportTitle(type, range);
+  const build = (input: {
+    stats: ReportStat[]; tables: ReportTable[]; charts: ReportChart[]; empty?: ReportResult['empty']; notes?: string[]; range?: string; title?: string;
+  }): ReportResult => ({
+    charts: input.charts,
+    empty: input.empty,
+    doc: {
+      title: input.title ?? title, businessName: settings.businessName, range: input.range ?? formatRange(range), createdAt, timeZone: timeZoneLabel(fromDay(range.from).getTime()),
+      methodNote: methodNote(settings), notes: input.notes ?? [], stats: input.stats, tables: input.tables, fileName: fileName(input.title ?? title, range),
+    },
+  });
+  const bucket = bucketFor(range);
+  // Henüz gelmemiş günler grafikte ve dökümde sıfır satış gibi görünmesin.
+  const elapsed: DayRange = { from: range.from, to: range.to > toDay() && range.from <= toDay() ? toDay() : range.to };
+
+  switch (type) {
+    case 'daily': case 'weekly': case 'monthly': case 'yearly': {
+      const summary = await getSalesSummary(db, range);
+      const products = await getProductSales(db, range);
+      const categories = await getCategorySales(db, range);
+      const single = range.from === range.to;
+      // Tek günün grafiği tek çubuk olurdu; önceki günlerle birlikte gösterilir.
+      const chartRange = single ? { from: addDays(range.to, -6), to: range.to } : elapsed;
+      const series = await getSalesSeries(db, chartRange, bucket);
+      const items = series.map((p) => ({ ...p, name: bucketName(p.key, bucket, range) }));
+      return build({
+        stats: salesStats(summary, products),
+        empty: products.length ? undefined : NO_SALES,
+        charts: [
+          { kind: 'trend', type: 'bar', title: single ? 'Son 7 gün' : `${BUCKET_TITLES[bucket]} ciro`, label: 'Ciro', secondary: 'Kâr', points: series.map((p) => ({ key: p.key, label: p.label, value: p.revenue, secondary: p.profit })) },
+          ...categoryChart(categories),
+        ],
+        tables: [
+          paymentTable(summary),
+          categoryTable(categories),
+          productTable(products),
+          ...(single ? [] : [table({
+            title: `${BUCKET_TITLES[bucket]} döküm`,
+            items,
+            columns: [
+              { label: 'Dönem', type: 'text', get: (p) => p.name, total: 'Toplam' },
+              { label: 'Net satış', type: 'money', get: (p) => p.revenue, total: summary.netSales },
+              { label: 'Brüt kâr', type: 'money', get: (p) => p.profit, total: summary.grossProfit },
+            ],
+            view: (p) => ({ key: p.key, title: p.name, subtitle: `Kâr ${formatMoney(p.profit)}`, value: formatMoney(p.revenue) }),
+          })]),
+        ],
+      });
+    }
+
+    case 'products': {
+      const products = await getProductSales(db, range, { order, includeUnsold: order === 'worst' });
+      const sold = products.filter((p) => p.quantity !== 0 || p.revenue !== 0);
+      const byQuantity = order !== 'revenue';
+      const names = { revenue: 'Ciroya göre sıralı', best: 'En çok satılan ürünler', worst: 'En az satılan ürünler' };
+      return build({
+        title: `${title} – ${names[order].toLocaleLowerCase('tr')}`,
+        stats: [
+          { label: 'Net ciro', type: 'money', value: sumOf(products, (p) => p.revenue), icon: 'cash-outline' },
+          { label: 'Brüt kâr', type: 'money', value: sumOf(products, (p) => p.profit), icon: 'trending-up-outline', tone: 'success' },
+          { label: 'Satılan ürün çeşidi', type: 'int', value: sold.length },
+          { label: 'Satılan miktar', type: 'text', value: totalQuantity(products) },
+        ],
+        empty: products.length ? undefined : NO_SALES,
+        notes: order === 'worst' ? ['Listeye hiç satılmayan aktif ürünler de dahildir.'] : [],
+        charts: [{
+          kind: 'share', title: `${names[order]} (ilk 10)`, format: byQuantity ? (v) => formatQty(v) : undefined,
+          items: products.slice(0, 10).map((p) => ({ key: String(p.product_id), label: p.name, value: byQuantity ? p.quantity : p.revenue, hint: byQuantity ? p.unit : undefined })),
+        }],
+        tables: [productTable(products, names[order])],
+      });
+    }
+
+    case 'categories': {
+      const categories = await getCategorySales(db, range);
+      const groups = await getGroupSales(db, range);
+      return build({
+        stats: [
+          { label: 'Net ciro', type: 'money', value: sumOf(categories, (c) => c.revenue), icon: 'cash-outline' },
+          { label: 'Brüt kâr', type: 'money', value: sumOf(categories, (c) => c.profit), icon: 'trending-up-outline', tone: 'success' },
+        ],
+        empty: categories.length ? undefined : NO_SALES,
+        notes: ['Satışlar, ürünün bugünkü kategorisine göre gruplanır.'],
+        charts: categoryChart(categories),
+        tables: [categoryTable(categories), table({
+          title: 'Ürün gruplarına göre',
+          items: groups,
+          columns: [
+            { label: 'Ürün grubu', type: 'text', get: (g) => g.name, total: 'Toplam' },
+            { label: 'Kategori', type: 'text', get: (g) => g.category },
+            { label: 'Net satış', type: 'money', get: (g) => g.revenue, total: sumOf(groups, (g) => g.revenue) },
+          ],
+          view: (g) => ({ key: String(g.key), title: g.name, subtitle: g.category ?? undefined, value: formatMoney(g.revenue) }),
+        })],
+      });
+    }
+
+    case 'purchases': {
+      const purchases = await listPurchases(db, { range, limit: -1 });
+      const valid = purchases.filter((p) => p.status === 'completed');
+      const products = await getPurchasedProducts(db, range);
+      const suppliers = new Map<string, { key: string; label: string; value: number }>();
+      for (const p of valid) {
+        const key = String(p.supplier_id ?? 0);
+        const entry = suppliers.get(key) ?? { key, label: p.supplier_name ?? 'Tedarikçi belirtilmemiş', value: 0 };
+        entry.value += p.total_amount;
+        suppliers.set(key, entry);
+      }
+      const total = sumOf(valid, (p) => p.total_amount);
+      const paid = sumOf(valid, (p) => p.paid_amount);
+      return build({
+        stats: [
+          { label: 'Alış tutarı', type: 'money', value: total, icon: 'cart-outline' },
+          { label: 'Alış kaydı', type: 'int', value: valid.length, icon: 'document-text-outline' },
+          { label: 'Ödenen', type: 'money', value: paid },
+          { label: 'Kalan borç', type: 'money', value: total - paid },
+          { label: 'İptal edilen alış', type: 'int', value: purchases.length - valid.length },
+        ],
+        empty: purchases.length ? undefined : { title: 'Bu dönemde alış yok', message: 'Başka bir dönem seçin ya da yeni bir alış kaydedin.' },
+        notes: purchases.length > valid.length ? ['İptal edilen alışlar listede yer alır, toplamlara katılmaz.'] : [],
+        charts: valid.length ? [{ kind: 'share', title: 'Tedarikçilere göre', items: [...suppliers.values()].sort((a, b) => b.value - a.value) }] : [],
+        tables: [
+          table({
+            title: 'Alış kayıtları',
+            items: purchases,
+            columns: [
+              { label: 'Tarih', type: 'day', get: (p) => p.purchase_day, total: 'Toplam' },
+              { label: 'Tedarikçi', type: 'text', get: (p) => p.supplier_name },
+              { label: 'Fatura no', type: 'text', get: (p) => p.invoice_number },
+              { label: 'Ürünler', type: 'text', get: (p) => p.item_names },
+              { label: 'Ödeme yöntemi', type: 'text', get: (p) => PAYMENT_LABELS[p.payment_method] },
+              { label: 'Durum', type: 'text', get: (p) => (p.status === 'cancelled' ? 'İptal edildi' : PAYMENT_STATE_LABELS[paymentState(p)]) },
+              { label: 'Tutar', type: 'money', get: (p) => p.total_amount, total },
+              { label: 'Ödenen', type: 'money', get: (p) => p.paid_amount, total: paid },
+            ],
+            note: purchases.length > valid.length ? 'Toplam satırına iptal edilen alışlar dahil değildir.' : undefined,
+            view: (p) => ({
+              key: String(p.id), title: p.supplier_name ?? p.item_names, href: `/purchase/${p.id}`, value: formatMoney(p.total_amount),
+              subtitle: [formatDayShort(p.purchase_day), p.invoice_number, p.status === 'cancelled' ? 'İptal edildi' : PAYMENT_STATE_LABELS[paymentState(p)]].filter(Boolean).join(' · '),
+              tone: p.status === 'cancelled' ? 'neutral' : undefined,
+            }),
+          }),
+          table({
+            title: 'Alınan ürünler',
+            items: products,
+            columns: [
+              { label: 'Ürün', type: 'text', get: (p) => p.name, total: 'Toplam' },
+              { label: 'Miktar', type: 'qty', get: (p) => p.quantity },
+              { label: 'Birim', type: 'text', get: (p) => p.unit },
+              { label: 'Ort. alış fiyatı', type: 'money', get: (p) => Math.round((p.total * 1000) / p.quantity) },
+              { label: 'Tutar', type: 'money', get: (p) => p.total, total },
+            ],
+            view: (p) => ({ key: String(p.product_id), title: p.name, subtitle: `${formatQty(p.quantity, p.unit)} × ${formatMoney(Math.round((p.total * 1000) / p.quantity))}`, value: formatMoney(p.total), href: `/product/${p.product_id}` }),
+          }),
+        ],
+      });
+    }
+
+    case 'stock': {
+      const report = await getStockReport(db);
+      const products = await listProducts(db, { limit: -1 });
+      const series = await getStockSeries(db, elapsed, bucket);
+      const movements = await getMovementTotals(db, range);
+      const cost = (p: (typeof products)[number]) => costTotal(Math.max(0, p.stock_quantity), p.avg_cost_x100);
+      const sale = (p: (typeof products)[number]) => lineTotal(Math.max(0, p.stock_quantity), effectivePrice(p));
+      return build({
+        range: `Stok: rapor anındaki durum · Hareketler: ${formatRange(range)}`,
+        stats: [
+          { label: 'Stokun maliyet değeri', type: 'money', value: report.costValue, icon: 'cube-outline' },
+          { label: 'Stokun satış değeri', type: 'money', value: report.saleValue, icon: 'pricetag-outline', tone: 'success' },
+          { label: 'Ürün çeşidi', type: 'int', value: report.productCount },
+          { label: 'Stok miktarı', type: 'text', value: unitTotals(await getStockByUnit(db)) },
+          { label: 'Kritik stokta', type: 'int', value: report.criticalCount },
+          { label: 'Tükenen', type: 'int', value: report.outCount },
+        ],
+        empty: products.length ? undefined : { title: 'Henüz ürün yok', message: 'Ürün ekledikçe stok raporu burada oluşur.' },
+        notes: ['Maliyet değeri güncel ortalama maliyetle, satış değeri geçerli satış fiyatıyla hesaplanır. Satır değerleri kuruşa yuvarlandığı için toplamdan birkaç kuruş sapabilir.'],
+        charts: [{ kind: 'trend', type: 'bar', title: 'Stok değişimi (maliyet değeri)', label: 'Çıkan', secondary: 'Giren', points: series.map((p) => ({ key: p.key, label: p.label, value: p.outgoing, secondary: p.incoming })) }],
+        tables: [
+          table({
+            title: 'Hareket türleri',
+            items: movements,
+            columns: [
+              { label: 'Hareket', type: 'text', get: (m) => MOVEMENT_LABELS[m.type], total: 'Toplam' },
+              { label: 'Kayıt', type: 'int', get: (m) => m.count, total: sumOf(movements, (m) => m.count) },
+              { label: 'Giren değer', type: 'money', get: (m) => m.incoming, total: sumOf(movements, (m) => m.incoming) },
+              { label: 'Çıkan değer', type: 'money', get: (m) => m.outgoing, total: sumOf(movements, (m) => m.outgoing) },
+            ],
+            emptyText: 'Bu dönemde stok hareketi yok.',
+            view: (m) => ({ key: m.type, title: MOVEMENT_LABELS[m.type], subtitle: `${m.count} kayıt`, value: `${m.incoming ? '+' : '-'}${formatMoney(m.incoming || m.outgoing)}` }),
+          }),
+          table({
+            title: 'Ürün stokları',
+            items: products,
+            columns: [
+              { label: 'Ürün', type: 'text', get: (p) => p.name, total: 'Toplam' },
+              { label: 'Barkod', type: 'text', get: (p) => p.barcode },
+              { label: 'Kategori', type: 'text', get: (p) => p.category_name },
+              { label: 'Stok', type: 'qty', get: (p) => p.stock_quantity },
+              { label: 'Minimum', type: 'qty', get: (p) => p.minimum_stock },
+              { label: 'Birim', type: 'text', get: (p) => p.unit },
+              { label: 'Durum', type: 'text', get: (p) => STOCK_STATUS_LABELS[stockStatus(p.stock_quantity, p.minimum_stock)] },
+              { label: 'Maliyet değeri', type: 'money', get: cost, total: report.costValue },
+              { label: 'Satış değeri', type: 'money', get: sale, total: report.saleValue },
+            ],
+            view: (p) => ({
+              key: String(p.id), title: p.name, href: `/product/${p.id}`, value: formatMoney(cost(p)),
+              subtitle: `${formatQty(p.stock_quantity, p.unit)} · ${STOCK_STATUS_LABELS[stockStatus(p.stock_quantity, p.minimum_stock)]}`,
+            }),
+          }),
+        ],
+      });
+    }
+
+    case 'profit': {
+      const summary = await getSalesSummary(db, range);
+      const products = await getProductSales(db, range, { order: 'profit' });
+      const categories = (await getCategorySales(db, range)).sort((a, b) => b.profit - a.profit);
+      const series = await getSalesSeries(db, elapsed, bucket);
+      const bases = settings.profitVat === 'excluded' ? await getNetOfVat(db, range) : null;
+      const margin = (p: ProductSalesRow) => {
+        const base = bases ? (bases.get(p.product_id) ?? 0) : p.revenue;
+        return base > 0 ? (p.profit / base) * 100 : null;
+      };
+      return build({
+        stats: [
+          { label: 'Brüt kâr', type: 'money', value: summary.grossProfit, icon: 'trending-up-outline', tone: summary.grossProfit < 0 ? 'danger' : 'success' },
+          { label: 'Kâr marjı', type: 'percent', value: summary.margin, icon: 'pie-chart-outline', tone: 'success' },
+          { label: 'Net ciro', type: 'money', value: summary.netSales },
+          { label: 'Satılan malın maliyeti', type: 'money', value: summary.cost },
+        ],
+        empty: products.length ? undefined : NO_SALES,
+        notes: ['Brüt kârdan kira, personel ve benzeri giderler düşülmez. Tekrar satılamayan iadenin maliyeti kârdan düşülür.'],
+        charts: [
+          { kind: 'trend', type: series.length > 1 ? 'line' : 'bar', title: 'Kâr değişimi', label: 'Kâr', points: series.map((p) => ({ key: p.key, label: p.label, value: p.profit })) },
+          { kind: 'share', title: 'Kategorilere göre kâr', items: categories.map((c) => ({ key: String(c.category_id), label: c.name, value: c.profit, color: c.color })) },
+        ],
+        tables: [
+          table({
+            title: 'Ürünlere göre kâr',
+            items: products,
+            columns: [
+              { label: 'Ürün', type: 'text', get: (p) => p.name, total: 'Toplam' },
+              { label: 'Net satış', type: 'money', get: (p) => p.revenue, total: summary.netSales },
+              { label: 'Maliyet', type: 'money', get: (p) => p.cost, total: summary.cost },
+              { label: 'Brüt kâr', type: 'money', get: (p) => p.profit, total: summary.grossProfit },
+              { label: 'Marj', type: 'percent', get: margin, total: summary.margin },
+            ],
+            view: (p) => ({ key: String(p.product_id), title: p.name, subtitle: `Ciro ${formatMoney(p.revenue)} · Marj ${formatPercent(margin(p))}`, value: formatMoney(p.profit), tone: p.profit < 0 ? 'danger' : undefined, href: `/product/${p.product_id}` }),
+          }),
+          table({
+            title: `${BUCKET_TITLES[bucket]} döküm`,
+            items: series,
+            columns: [
+              { label: 'Dönem', type: 'text', get: (p) => bucketName(p.key, bucket, range), total: 'Toplam' },
+              { label: 'Net satış', type: 'money', get: (p) => p.revenue, total: summary.netSales },
+              { label: 'Brüt kâr', type: 'money', get: (p) => p.profit, total: summary.grossProfit },
+            ],
+            view: (p) => ({ key: p.key, title: bucketName(p.key, bucket, range), subtitle: `Ciro ${formatMoney(p.revenue)}`, value: formatMoney(p.profit), tone: p.profit < 0 ? 'danger' : undefined }),
+          }),
+        ],
+      });
+    }
+
+    case 'pos': {
+      const days = await getPosDays(db, range);
+      const reported = days.filter((d) => d.pos !== null);
+      const app = sumOf(reported, (d) => d.app);
+      const pos = sumOf(reported, (d) => d.pos ?? 0);
+      return build({
+        stats: [
+          { label: 'POS toplamı', type: 'money', value: reported.length ? pos : null, icon: 'card-outline' },
+          { label: 'Uygulama toplamı', type: 'money', value: reported.length ? app : null, icon: 'phone-portrait-outline' },
+          { label: 'Genel fark (POS − uygulama)', type: 'money', value: reported.length ? pos - app : null },
+          { label: 'Eşleşen işlem', type: 'int', value: sumOf(days, (d) => d.matched) },
+          { label: 'Çözülmemiş kayıt', type: 'int', value: sumOf(days, (d) => d.open) },
+          { label: 'POS raporu olmayan gün', type: 'int', value: days.length - reported.length },
+        ],
+        empty: days.length ? undefined : { title: 'Karşılaştırılacak kayıt yok', message: 'Bu dönemde POS raporu ya da kartlı satış bulunmuyor.' },
+        notes: ['Yalnız kart içeren POS raporları kart tahsilatıyla, kasa raporları bütün tahsilatla karşılaştırılır. Toplamlara yalnızca raporu olan günler katılır.'],
+        charts: reported.length ? [{ kind: 'trend', type: 'bar', title: 'Uygulama ve POS', label: 'Uygulama', secondary: 'POS', points: [...reported].reverse().map((d) => ({ key: d.day, label: `${d.day.slice(8)}.${d.day.slice(5, 7)}`, value: d.app, secondary: d.pos ?? 0 })) }] : [],
+        tables: [table({
+          title: 'Günlere göre',
+          items: days,
+          columns: [
+            { label: 'Gün', type: 'day', get: (d) => d.day, total: 'Toplam' },
+            { label: 'Kapsam', type: 'text', get: (d) => (d.pos === null ? 'POS raporu yok' : d.coversAll ? 'Tüm ödemeler' : 'Yalnız kart') },
+            { label: 'Uygulama', type: 'money', get: (d) => d.app, total: app },
+            { label: 'POS', type: 'money', get: (d) => d.pos, total: pos },
+            { label: 'Fark', type: 'money', get: (d) => d.difference, total: pos - app },
+            { label: 'Eşleşen', type: 'int', get: (d) => d.matched, total: sumOf(days, (d) => d.matched) },
+            { label: 'Çözülmemiş', type: 'int', get: (d) => d.open, total: sumOf(days, (d) => d.open) },
+          ],
+          note: reported.length < days.length ? 'Toplam satırına POS raporu olmayan günlerin tutarı dahil değildir.' : undefined,
+          view: (d) => ({
+            key: d.day, title: formatDay(d.day), href: `/pos/${d.day}`,
+            subtitle: d.pos === null ? `POS raporu yok · Kart ${formatMoney(d.app)}` : `Uygulama ${formatMoney(d.app)} · POS ${formatMoney(d.pos)}${d.open ? ` · ${d.open} çözülmemiş` : ''}`,
+            value: d.difference === null ? undefined : d.difference === 0 ? 'Fark yok' : formatMoney(d.difference), tone: d.difference ? 'danger' : undefined,
+          }),
+        })],
+      });
+    }
+
+    case 'returns': {
+      const returns = await listReturns(db, { range });
+      const cancelled = await getCancelledSales(db, range);
+      const total = sumOf(returns, (r) => r.amount);
+      const reasons = new Map<string, number>();
+      for (const r of returns) reasons.set(r.reason ?? 'Neden belirtilmemiş', (reasons.get(r.reason ?? 'Neden belirtilmemiş') ?? 0) + r.amount);
+      return build({
+        stats: [
+          { label: 'İade tutarı', type: 'money', value: total, icon: 'return-down-back-outline', tone: 'warning' },
+          { label: 'İade işlemi', type: 'int', value: new Set(returns.map((r) => r.return_id)).size, icon: 'receipt-outline' },
+          { label: 'Tekrar satılamayan iade', type: 'money', value: sumOf(returns.filter((r) => !r.restockable), (r) => r.amount) },
+          { label: 'İptal edilen satış', type: 'int', value: cancelled.length },
+          { label: 'İptal tutarı', type: 'money', value: sumOf(cancelled, (c) => c.total_amount) },
+        ],
+        empty: returns.length || cancelled.length ? undefined : { title: 'Bu dönemde iade ya da iptal yok', message: 'İade ve iptaller, yapıldıkları güne göre listelenir.' },
+        notes: ['İade ve iptaller, satışın değil işlemin yapıldığı güne yazılır.'],
+        charts: returns.length ? [{ kind: 'share', title: 'İade nedenleri', items: [...reasons].sort((a, b) => b[1] - a[1]).map(([label, value]) => ({ key: label, label, value, color: '#E58A16' })) }] : [],
+        tables: [
+          table({
+            title: 'İadeler',
+            items: returns,
+            columns: [
+              { label: 'Tarih', type: 'time', get: (r) => r.created_at, total: 'Toplam' },
+              { label: 'Satış no', type: 'text', get: (r) => r.transaction_number },
+              { label: 'Ürün', type: 'text', get: (r) => r.product_name },
+              { label: 'Miktar', type: 'qty', get: (r) => r.quantity },
+              { label: 'Birim', type: 'text', get: (r) => r.unit },
+              { label: 'Tutar', type: 'money', get: (r) => r.amount, total },
+              { label: 'İade yöntemi', type: 'text', get: (r) => PAYMENT_LABELS[r.refund_method] },
+              { label: 'Neden', type: 'text', get: (r) => r.reason },
+              { label: 'Ürün durumu', type: 'text', get: (r) => (r.restockable ? 'Stoğa döndü' : 'Satılamaz') },
+            ],
+            emptyText: 'Bu dönemde iade yok.',
+            view: (r) => ({
+              key: `${r.return_id}-${r.product_name}-${r.quantity}-${r.amount}`, title: r.product_name, href: `/sale/${r.sale_id}`, value: formatMoney(r.amount),
+              subtitle: [formatDayShort(r.return_day), formatQty(r.quantity, r.unit), r.restockable ? 'Stoğa döndü' : 'Satılamaz', r.reason].filter(Boolean).join(' · '),
+            }),
+          }),
+          table({
+            title: 'İptal edilen satışlar',
+            items: cancelled,
+            columns: [
+              { label: 'İptal günü', type: 'day', get: (c) => c.cancelled_day, total: 'Toplam' },
+              { label: 'Satış no', type: 'text', get: (c) => c.transaction_number },
+              { label: 'Satış günü', type: 'day', get: (c) => c.sale_day },
+              { label: 'Tutar', type: 'money', get: (c) => c.total_amount, total: sumOf(cancelled, (c) => c.total_amount) },
+              { label: 'Neden', type: 'text', get: (c) => c.cancel_reason },
+            ],
+            emptyText: 'Bu dönemde iptal yok.',
+            view: (c) => ({ key: String(c.id), title: c.transaction_number, subtitle: [formatDayShort(c.cancelled_day), c.cancel_reason].filter(Boolean).join(' · '), value: formatMoney(c.total_amount), href: `/sale/${c.id}` }),
+          }),
+        ],
+      });
+    }
+  }
+}
+
+/** Ana sayfa grafiği: son 7 gün, 8 hafta ya da 12 ay */
+export function trendRange(bucket: Bucket, today: string): DayRange {
+  if (bucket === 'day') return { from: addDays(today, -6), to: today };
+  if (bucket === 'week') return { from: addDays(startOfWeek(today), -49), to: today };
+  const [y, m] = today.split('-').map(Number);
+  return { from: `${m === 12 ? y : y - 1}-${String((m % 12) + 1).padStart(2, '0')}-01`, to: today };
+}
