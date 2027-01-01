@@ -17,19 +17,24 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 | Miktar | Tam sayı binde bir (`1 adet` = 1000, `1,25 kg` = 1250) |
 | Birim maliyet (`*_x100`) | Kuruşun yüzde biri |
 | KDV | Baz puan (`%20` = 2000) |
-| `*_at` / `*_day` | Epoch ms / kayıt anındaki yerel gün `YYYY-MM-DD` |
+| `*_at` / `*_day` | Epoch ms / işlemin yerel günü `YYYY-MM-DD` |
 
 ## Kurallar
 
 - **Stok yalnızca `applyMovement` ile değişir.** Hareket, stok miktarı, ortalama maliyet, şube stoku ve partiler aynı transaction içinde yazılır. Hareketler tetikleyiciyle korunur; güncellenemez ve silinemez.
 - **Transaction içinde yalnızca `tx` kullanılır.** Bütün erişim tek kuyruktan geçer; içeride dıştaki `db` çağrılırsa kuyruk kilitlenir.
 - **Maliyet satış anında satıra kopyalanır.** Sonraki alışlar geçmiş kârı değiştirmez. Yöntem (ağırlıklı ortalama / parti maliyeti) ayarlardan seçilir ve yalnızca sonraki satışları etkiler.
+- **Geriye dönük satış** (`createSale({ at })`) gün ve saat olarak yapıldığı ana, `created_at` ve stok hareketi olarak kayıt anına yazılır; geçmiş stok hareketleri araya kayıt almaz. Maliyet kayıt anındakidir. Arşivlenmiş gün sonu değişmez, yeni revizyon alınır.
 - **İptal ve iade ters kayıttır.** Asıl satış değişmez; etkisi, yapıldığı güne eksi olarak yazılır. Böylece kapanmış bir günün raporu sonradan değişmez.
 - **Tekrar satılamayan iade** stoğa dönmez; maliyeti zarar olarak kârdan düşer.
 - **Raporlar** yalnızca `sale_facts` ve `payment_facts` görünümlerinden hesaplanır.
 - **Gün sonu** arşivdir: o anki rakamların kopyasını saklar, aynı gün tekrar alınırsa yeni revizyon açılır.
 - **Parti tüketim sırası:** önce SKT'si yakın olan (tarihi geçmiş parti dahil), tarihsizlerde ilk giren. Geri gelen mal kendi SKT ve parti numarasıyla döner. Hangi çıkışın hangi partiden karşılandığı `movement_batches` tablosundadır.
-- **Alış satırının toplamı** faturadaki tutardır; birim fiyat ondan kuruşa yuvarlanabilir. Alış iptalinde fiyat, geçerli son alışa ya da daha sonra elle girilen fiyata döner.
+- **Alış satırının toplamı** faturadaki tutardır; birim fiyat ondan kuruşa yuvarlanabilir. Bedelsiz satır ortalama maliyeti düşürür, alış fiyatını değiştirmez. Alış iptalinde fiyat, geçerli son ücretli alışa ya da daha sonra elle girilen fiyata döner. İptalden sonra hesaplanan ortalama, eldeki partilerin hiçbirinde olmayan bir maliyete çıkarsa partilerin kendi maliyeti kullanılır.
+- **KDV:** kayıtlı bütün tutarlar KDV dahildir. Alış formunda KDV hariç yazılan fiyat, ürünün oranıyla satır satır çevrilip öyle kaydedilir.
+- **Miktar yazımı** birime göre okunur (`parseQty(metin, birim)`): `1.000` adet bin adettir, `1.250` kg bir kilo 250 gramdır.
+- **Stok varken maliyet ortalamadır,** bedelsiz malda 0 olabilir. Alış fiyatı yalnızca stok yokken ya da eksiye düşen pay için kullanılır.
+- **Pasif ürünün eldeki stoku** stok değerine ve miktarına dahildir; ürün, kritik ve tükenen sayılarına değildir.
 - **Kasa raporu kartı da kapsar.** Aynı gün kart (POS) raporu da varsa kart tutarı toplamda bir kez sayılır.
 - **Şube:** `products.stock_quantity` işletme toplamı, `product_stock` şube stokudur. Hareket, satış, alış, sayım ve POS raporu bir şubeye aittir; verilmezse etkin şube kullanılır. Maliyet ve minimum stok işletme genelindedir. Şube silinmez, pasife alınır; pasif şubeye hareket yazılamaz.
 - **Transfer** malı maliyeti, SKT'si ve parti numarasıyla taşır; toplam stoku, ortalama maliyeti ve kârı değiştirmez.
@@ -44,3 +49,20 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 ## Google Drive
 
 `src/features/backup/driveApi.ts` yalnızca HTTP katmanıdır ve sahte Drive ile test edilir; `drive.ts` telefon tarafını bağlar. Yalnızca `drive.file` izni istenir. Eski yedekler, yeni yedek doğrulandıktan sonra ve yalnızca bu kuruluma ait olanlardan silinir.
+
+## Yarım kalan işler
+
+- Açık sayım, satış ve alış formu `src/lib/drafts.ts` ile `taslaklar/` klasörüne yazılır: en geç yarım saniyede bir ve uygulama arka plana geçerken. Her yazış yeni dosyadır, bir önceki kalır; yarım yazılan dosya okunurken atlanır.
+- **Çift kayıt olmaz.** Dosya veritabanıyla aynı anda silinemediği için kayıt `saveOnce` ile yapılır: taslağın kimliği kayıtla aynı işlemde `counters` tablosuna yazılır. Kimliği orada olan taslak önerilmez ve yeniden kaydedilemez.
+- Devam ederken (`src/features/drafts/resume.ts`) ürün, fiyat, stok ve şube veritabanından yeniden okunur, değişenler kullanıcıya söylenir. Sayımda stoku değişen ürün yeniden saydırılır.
+- Geri yükleme `draftScope` ayarını aynı işlemde değiştirir; önceki veritabanından kalan taslaklar geçersiz olur.
+- Taslağın içeriğinin biçimi değişirse `types.ts` içindeki `version` artırılır; eski biçimdeki taslaklar silinir.
+
+## Yedek ve kurtarma
+
+- **Tek geri yükleme yolu** `restoreBackup`'tır (`src/lib/safetyCopy.ts`). Önce şimdiki kayıtları `geri-alma/` klasörüne yedek biçiminde yazar, sonra yedeği tek SQLite işlemiyle koyar. Tek kopya tutulur; geri alma da aynı yoldan geçtiği için kendisi de geri alınabilir.
+- **Telefona ait ayarlar** (`DEVICE_SETTINGS`) yedekle taşınmaz: bildirim ve Drive durumu, son yedek zamanları, hatırlatma süresi.
+- **Yedek hatırlatması** (`backupReminder.ts`) son dosya ve Drive yedeğinin yenisine bakar. Yedekten sonra kayıt girilmediyse uyarmaz. Dosyanın paylaşılan yerde saklanıp saklanmadığı bilinemez.
+- **Şema yükseltmesinden önce** veritabanının kopyası alınır, başarılı açılışta silinir.
+- **Veritabanı açılamazsa** `_layout.tsx` yönlendirici yerine `RecoveryScreen` çizer. Kurtarma bozuk dosyayı `bozuk-veritabani/` klasörüne taşır. Hazır veritabanı önce `stok-yeni.db` adıyla durur; değişim yarıda kalırsa sonraki açılış tamamlar.
+- Veritabanı dosyalarına yalnızca `src/db/files.ts` dokunur.

@@ -40,8 +40,8 @@ export default function BranchesScreen() {
               {!b.is_active ? <Badge label="Pasif" /> : current && open.length > 1 ? <Badge label="Etkin" tone="primary" /> : null}
               <Icon name="chevron-forward" size={18} color={colors.textMuted} />
             </Pressable>
-            <View style={styles.row}>
-              <View style={styles.flex}><Txt variant="small">Stok değeri</Txt><Txt variant="strong">{formatMoney(b.cost_value)}</Txt></View>
+            <View style={[styles.row, { alignItems: 'flex-start' }]}>
+              <View style={styles.flex}><Txt variant="small">Stok değeri</Txt><Txt variant="strong">{formatMoney(b.cost_value)}</Txt>{b.passive_count ? <Txt variant="small">{b.passive_count} pasif ürün dahil</Txt> : null}</View>
               <View style={styles.flex}><Txt variant="small">Stoktaki ürün</Txt><Txt variant="strong">{b.product_count} çeşit</Txt></View>
             </View>
             {b.is_active && !current ? <Button kind="secondary" title="Etkin şube yap" loading={busy} onPress={() => void activate(b)} /> : null}

@@ -5,8 +5,10 @@ import { daysLabel, EXPIRY_TONES } from '@/features/batches/labels';
 import { getUnresolvedPosDays } from '@/features/reports/queries';
 import { formatDay } from '@/lib/dates';
 import { formatQty } from '@/lib/numbers';
+import { getBackupState, type BackupState } from '@/services/backupReminder';
 import { listExpiring, type ExpiringBatch, type ExpiryStatus } from '@/services/batches';
 import { listProducts, type Product } from '@/services/products';
+import { getSettings } from '@/services/settings';
 import { colors, spacing } from '@/theme';
 import { Badge, Card, EmptyState, ErrorState, IconButton, ListRow, Loading, ProductImage, Screen, StockBadge, Txt, useBranches, useQuery } from '@/ui';
 
@@ -14,6 +16,7 @@ type Item =
   | { kind: 'heading'; key: string; title: string; status?: ExpiryStatus }
   | { kind: 'batch'; key: string; batch: ExpiringBatch }
   | { kind: 'product'; key: string; product: Product }
+  | { kind: 'backup'; key: string; alert: NonNullable<BackupState['alert']> }
   | { kind: 'pos'; key: string; day: string; branch_id: number; branch_name: string; count: number };
 
 export default function AlertsScreen() {
@@ -24,11 +27,13 @@ export default function AlertsScreen() {
     const critical = await listProducts(db, { stock: 'critical', limit: -1 });
     const pos = await getUnresolvedPosDays(db);
     const expiring = await listExpiring(db);
+    const { alert } = await getBackupState(db, await getSettings(db));
     const section = (title: string, items: Item[], status?: ExpiryStatus): Item[] => (items.length ? [{ kind: 'heading', key: title, title: `${title} (${items.length})`, status }, ...items] : []);
     const batches = (title: string, status: ExpiryStatus) =>
       section(title, expiring.filter((b) => b.status === status).map((batch) => ({ kind: 'batch', key: `b${batch.id}`, batch })), status);
     const product = (p: Product): Item => ({ kind: 'product', key: `p${p.id}`, product: p });
     return [
+      ...(alert ? [{ kind: 'backup' as const, key: 'backup', alert }] : []),
       ...batches('Tarihi geçen', 'expired'),
       ...batches('Tarihi bugün dolan', 'today'),
       ...section('Stokta yok', out.map(product)),
@@ -45,7 +50,7 @@ export default function AlertsScreen() {
           data={data}
           keyExtractor={(i) => i.key}
           contentContainerStyle={{ padding: spacing.lg, gap: spacing.sm }}
-          ListEmptyComponent={<EmptyState icon="checkmark-circle-outline" title="Uyarı yok" message="Tükenen, kritik seviyeye inen veya tarihi yaklaşan ürünler ile çözülmemiş POS kayıtları burada görünür." />}
+          ListEmptyComponent={<EmptyState icon="checkmark-circle-outline" title="Uyarı yok" message="Tükenen, kritik seviyeye inen veya tarihi yaklaşan ürünler, çözülmemiş POS kayıtları ve geciken yedek burada görünür." />}
           renderItem={({ item }) => {
             if (item.kind === 'heading') {
               const { status } = item;
@@ -66,6 +71,13 @@ export default function AlertsScreen() {
                 <Card style={{ paddingVertical: spacing.xs }}>
                   <ListRow icon="calendar-outline" iconTone={EXPIRY_TONES[b.status]} title={b.product_name} subtitle={`${formatDay(b.expiry_date!)} · ${formatQty(b.remaining, b.unit)}${multi ? ` · ${b.branch_name}` : ''}`}
                     right={<Badge label={daysLabel(b.days)} tone={EXPIRY_TONES[b.status]} />} onPress={() => router.push(`/product/${b.product_id}`)} />
+                </Card>
+              );
+            }
+            if (item.kind === 'backup') {
+              return (
+                <Card style={{ paddingVertical: spacing.xs }}>
+                  <ListRow icon="cloud-offline-outline" iconTone="warning" title={item.alert.title} subtitle={item.alert.subtitle} chevron onPress={() => router.push('/settings/backup')} />
                 </Card>
               );
             }

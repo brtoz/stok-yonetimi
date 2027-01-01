@@ -63,7 +63,7 @@ export default function PurchaseDetail() {
         <Card>
           {items.map((i) => <ListRow key={i.id} title={i.product_name} subtitle={[`${formatQty(i.quantity, i.unit)} × ${formatMoney(i.unit_price)}`, i.expiry_date && `SKT ${formatDayShort(i.expiry_date)}`, i.batch_number && `Parti no ${i.batch_number}`].filter(Boolean).join(' · ')} value={formatMoney(i.total_price)} onPress={() => router.push(`/product/${i.product_id}`)} />)}
           <Divider />
-          <InfoRow label="Toplam" value={formatMoney(purchase.total_amount)} strong />
+          <InfoRow label="Toplam (KDV dahil)" value={formatMoney(purchase.total_amount)} strong />
         </Card>
       </Section>
       <Section title="Ödeme ve fatura">

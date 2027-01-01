@@ -1,6 +1,6 @@
 import type { Db, SqlValue } from '@/db/types';
 import { normalizeBarcode } from '@/lib/barcode';
-import { toDay, type Day, type DayRange } from '@/lib/dates';
+import { addDays, formatDay, toDay, type Day, type DayRange } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { allocate, formatMoney, formatQty, lineTotal } from '@/lib/numbers';
 import { blankToNull, likePattern, searchKey } from '@/lib/text';
@@ -30,6 +30,15 @@ export interface SaleInput {
   note?: string;
   /** Verilmezse etkin şube */
   branchId?: number;
+  /** Unutulan satışın yapıldığı an; verilmezse şimdi. Stok yine kayıt anında düşer. */
+  at?: number;
+}
+
+export const earliestSaleDay = (now = Date.now()): Day => addDays(toDay(now), -365);
+export function saleMomentError(at: number, now = Date.now()): string | null {
+  if (!Number.isSafeInteger(at)) return 'Satış zamanı geçersiz.';
+  if (at > now) return 'Satış zamanı şimdiden ileri olamaz.';
+  return toDay(at) < earliestSaleDay(now) ? 'En fazla 1 yıl önceki bir satış eklenebilir.' : null;
 }
 
 /** Sepet toplamları; ekran ve kayıt aynı hesabı kullanır. */
@@ -53,6 +62,8 @@ export interface Sale {
   note: string | null;
   sale_day: Day;
   sale_at: number;
+  /** Satış sonradan girildiyse `sale_at` değerinden büyüktür */
+  created_at: number;
   cancel_reason: string | null;
   cancelled_at: number | null;
   item_count: number;
@@ -106,11 +117,14 @@ export function createSale(db: Db, input: SaleInput): Promise<number> {
     if (paid !== cart.total) throw new AppError(`Ödemeler toplamı (${formatMoney(paid)}) satış tutarına (${formatMoney(cart.total)}) eşit olmalıdır.`);
 
     const now = Date.now();
-    const day = toDay(now);
+    const at = input.at ?? now;
+    const wrong = saleMomentError(at, now);
+    if (wrong) throw new AppError(wrong);
+    const day = toDay(at);
     const branchId = input.branchId ?? (await getSettings(tx)).activeBranchId;
     const { lastId: id } = await tx.run(
       `INSERT INTO sales (branch_id, transaction_number, subtotal, discount_amount, total_amount, note, sale_day, sale_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-      [branchId, await nextTransactionNumber(tx, day), cart.subtotal, cart.discountTotal, cart.total, blankToNull(input.note), day, now, now],
+      [branchId, await nextTransactionNumber(tx, day), cart.subtotal, cart.discountTotal, cart.total, blankToNull(input.note), day, at, now],
     );
     const shares = allocate(discount, cart.lineNet);
     for (const [index, item] of input.items.entries()) {
@@ -119,6 +133,7 @@ export function createSale(db: Db, input: SaleInput): Promise<number> {
       if (!product.is_active) throw new AppError(`${product.name} pasif durumda, satılamaz.`);
       const movement = await applyMovement(tx, {
         productId: item.productId, branchId, type: 'sale', quantity: -item.quantity, referenceType: 'sale', referenceId: id, now,
+        description: day === toDay(now) ? undefined : `${formatDay(day)} satışı, sonradan girildi`,
       });
       await tx.run(
         `INSERT INTO sale_items (sale_id, product_id, product_name, quantity, unit_price, discount_amount, total_price, vat_rate, unit_cost_snapshot_x100, cost_total)
@@ -132,6 +147,22 @@ export function createSale(db: Db, input: SaleInput): Promise<number> {
     }
     return id;
   });
+}
+
+/** Geçmişe satış yazmadan önce kullanıcının bilmesi gerekenler. */
+export async function getBackdateWarnings(db: Db, input: { at: number; branchId: number; productIds: number[] }): Promise<{
+  /** Günün arşivlenmiş gün sonu: işletme geneli, yalnız bu şube ya da yok */
+  closed: 'all' | 'branch' | null;
+  /** Satıştan sonra eksik sayılmış ürünler: satılan miktar sayımda zaten düşülmüş olabilir */
+  counted: string[];
+}> {
+  const closings = await db.all<{ branch_id: number }>('SELECT DISTINCT branch_id FROM day_closings WHERE day = ? AND branch_id IN (0, ?)', [toDay(input.at), input.branchId]);
+  const counted = input.productIds.length === 0 ? [] : await db.all<{ name: string }>(
+    `SELECT p.name FROM products p WHERE p.id IN (${input.productIds.map(() => '?').join(',')}) AND EXISTS (
+       SELECT 1 FROM stock_count_items i JOIN stock_counts c ON c.id = i.count_id
+        WHERE i.product_id = p.id AND i.counted_quantity < i.system_quantity AND c.branch_id = ? AND c.created_at > ?) ORDER BY p.search_name`,
+    [...input.productIds, input.branchId, input.at]);
+  return { closed: closings.some((c) => c.branch_id === 0) ? 'all' : closings.length ? 'branch' : null, counted: counted.map((p) => p.name) };
 }
 
 /** Satışı ters hareketlerle iptal eder; kayıt geçmişte kalır, etkisi iptal gününe yazılır. */
@@ -268,7 +299,8 @@ function saleWhere(filter: SaleFilter) {
 
 export function listSales(db: Db, filter: SaleFilter & { limit?: number; offset?: number } = {}): Promise<Sale[]> {
   const { sql, params } = saleWhere(filter);
-  return db.all<Sale>(`${SELECT} WHERE ${sql} ORDER BY s.id DESC LIMIT ? OFFSET ?`, [...params, filter.limit ?? 100, filter.offset ?? 0]);
+  const order = 'ORDER BY s.sale_at DESC, s.id DESC';
+  return db.all<Sale>(`${SELECT} WHERE s.id IN (SELECT s.id FROM sales s WHERE ${sql} ${order} LIMIT ? OFFSET ?) ${order}`, [...params, filter.limit ?? 100, filter.offset ?? 0]);
 }
 /** Filtreye uyan bütün satışların adedi ve net tutarı (iptal edilenler ve iadeler düşülmüş). */
 export async function summarizeSales(db: Db, filter: SaleFilter = {}): Promise<{ count: number; total: number }> {

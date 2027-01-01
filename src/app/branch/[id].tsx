@@ -37,6 +37,7 @@ export default function BranchScreen() {
           <Card>
             <InfoRow label="Stoktaki ürün çeşidi" value={String(branch.product_count)} />
             <InfoRow label="Stok değeri (maliyet)" value={formatMoney(branch.cost_value)} />
+            {branch.passive_count ? <InfoRow label="Değere dahil pasif ürün" value={String(branch.passive_count)} /> : null}
             {branch.is_active && others > 0 ? (
               <>
                 <ListRow icon="cube-outline" title="Stok durumu" chevron onPress={() => router.push({ pathname: '/stock', params })} />

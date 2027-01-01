@@ -2,37 +2,50 @@ import { router, Stack, usePreventRemove } from 'expo-router';
 import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
+import { DraftOffers, ResumeNotes } from '@/features/drafts/DraftOffers';
+import type { Resumed } from '@/features/drafts/resume';
+import { PURCHASE_DRAFT, type PurchaseDraft } from '@/features/drafts/types';
+import { confirmLeave, useDraft } from '@/features/drafts/useDraft';
+import { vatLabel } from '@/features/products/formModel';
 import { confirmMissingExpiry } from '@/features/batches/labels';
-import { addToCart, EMPTY_CART, patchLine, readBatchLine, removeLine, splitLine, type BatchLine } from '@/features/batches/purchaseLines';
+import { addToCart, EMPTY_CART, patchLine, readBatchLine, removeLine, setCartVat, splitLine, type BatchLine, type VatMode } from '@/features/batches/purchaseLines';
 import { toDay } from '@/lib/dates';
 import { formatMoney, formatQty, parseMoney } from '@/lib/numbers';
 import { PAYMENT_LABELS, PAYMENT_METHODS, type PaymentMethod } from '@/services/domain';
+import { saveOnce } from '@/services/drafts';
 import { effectivePrice, type Product } from '@/services/products';
 import { createPurchase, PAYMENT_STATE_LABELS, type PaymentState } from '@/services/purchases';
+import { updateSettings } from '@/services/settings';
 import { listSuppliers } from '@/services/suppliers';
-import { colors, spacing } from '@/theme';
-import { BranchField, Button, Card, confirm, DateField, EmptyState, ExpiryField, Field, FieldShell, Icon, IconButton, MoneyField, ProductImage, Screen, Section, Segmented, SelectField, Txt, useAction, useBranches, useQuery } from '@/ui';
+import { colors, radius, spacing } from '@/theme';
+import { BranchField, Button, Card, DateField, EmptyState, ExpiryField, Field, FieldShell, Icon, IconButton, MoneyField, ProductImage, Screen, Section, Segmented, SelectField, Txt, useAction, useBranches, useQuery } from '@/ui';
 
 import { QtyStepper, ResultView } from './parts';
 import { ProductEntry } from './ProductEntry';
 import { getProducts } from './queries';
 
 const METHODS = PAYMENT_METHODS.map((value) => ({ value, label: PAYMENT_LABELS[value] }));
-const STATES = (['paid', 'partial', 'unpaid'] as const).map((value) => ({ value, label: PAYMENT_STATE_LABELS[value] }));
+// "Kısmi ödendi" dar telefonda üçlü seçime sığmaz.
+const STATES = (['paid', 'partial', 'unpaid'] as const).map((value) => ({ value, label: value === 'partial' ? 'Kısmen' : PAYMENT_STATE_LABELS[value] }));
+const VAT_MODES: { value: VatMode; label: string }[] = [{ value: 'included', label: 'KDV dahil' }, { value: 'excluded', label: 'KDV hariç' }];
 
-export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initial?: Product; initialSupplierId?: number; onRestart: () => void }) {
-  const [cart, setCart] = useState(() => (initial ? addToCart(EMPTY_CART, initial) : EMPTY_CART));
+export function PurchaseForm({ initial, initialVatMode, initialSupplierId, scope, resumed, onResume, onRestart }: {
+  initial?: Product; initialVatMode: VatMode; initialSupplierId?: number; scope: string; resumed?: Resumed<PurchaseDraft>; onResume: (id: string) => void; onRestart: () => void;
+}) {
+  const draft = resumed?.content;
+  const [vatMode, setVatMode] = useState(draft?.vatMode ?? initialVatMode);
+  const [cart, setCart] = useState(() => draft?.cart ?? (initial ? addToCart(EMPTY_CART, initial, initialVatMode) : EMPTY_CART));
   const { lines } = cart;
   const branches = useBranches();
-  const [chosenBranch, setChosenBranch] = useState<number | null>(null);
-  const [chosenSupplier, setChosenSupplier] = useState<number | null>(initialSupplierId ?? null);
+  const [chosenBranch, setChosenBranch] = useState<number | null>(draft?.branchId ?? null);
+  const [chosenSupplier, setChosenSupplier] = useState<number | null>(draft ? draft.supplierId : initialSupplierId ?? null);
   const [newSupplierAfter, setNewSupplierAfter] = useState<number | null>(null);
-  const [invoice, setInvoice] = useState('');
-  const [day, setDay] = useState(toDay());
-  const [state, setState] = useState<PaymentState>('paid');
-  const [paidText, setPaidText] = useState('');
-  const [method, setMethod] = useState<PaymentMethod>('cash');
-  const [note, setNote] = useState('');
+  const [invoice, setInvoice] = useState(draft?.invoice ?? '');
+  const [day, setDay] = useState(draft?.day ?? toDay());
+  const [state, setState] = useState<PaymentState>(draft?.state ?? 'paid');
+  const [paidText, setPaidText] = useState(draft?.paidText ?? '');
+  const [method, setMethod] = useState<PaymentMethod>(draft?.method ?? 'cash');
+  const [note, setNote] = useState(draft?.note ?? '');
   const [tried, setTried] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [saved, setSaved] = useState<{ id: number; total: number; unpaid: number } | null>(null);
@@ -45,21 +58,31 @@ export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initia
   // "Yeni tedarikçi" ile gidip dönünce, o andan sonra eklenen firma seçili gelir.
   const created = newSupplierAfter === null ? undefined : suppliers.data?.find((s) => s.id > newSupplierAfter);
   const supplierId = created?.id ?? chosenSupplier;
+  const session = useDraft(PURCHASE_DRAFT, scope, resumed?.id, lines.length > 0
+    ? { cart, vatMode, branchId: chosenBranch ?? branches?.activeId ?? null, supplierId, invoice, day, state, paidText, method, note } : null);
 
   usePreventRemove(lines.length > 0 && !saved && !leaving, ({ repeat }) => {
-    void confirm({ title: 'Alıştan çıkılsın mı?', message: 'Girilen ürünler kaydedilmedi ve silinecek.', confirmLabel: 'Çık', cancelLabel: 'Alışa dön', destructive: true })
+    void confirmLeave(session, { title: 'Alıştan çıkılsın mı?', message: 'Girdiğiniz ürünler henüz kaydedilmedi.', stay: 'Alışa dön' })
       .then((ok) => { if (ok) { setLeaving(true); repeat(); } });
   });
 
-  const add = (product: Product) => setCart((c) => addToCart(c, product));
+  const add = (product: Product) => setCart((c) => addToCart(c, product, vatMode));
+  const changeVat = (mode: VatMode) => {
+    setVatMode(mode);
+    setCart((c) => setCartVat(c, mode));
+    void run((db) => updateSettings(db, { purchaseVat: mode }));
+  };
   const patch = (key: number, change: Partial<BatchLine>) => setCart((c) => patchLine(c, key, change));
   const remove = (key: number) => setCart((c) => removeLine(c, key));
   const tracked = (line: BatchLine) => !!live.data?.find((p) => p.id === line.productId)?.track_expiry;
 
-  const reads = lines.map(readBatchLine);
+  const reads = lines.map((l) => readBatchLine(l, vatMode));
+  const excluded = vatMode === 'excluded';
+  const vatNote = excluded ? 'KDV hariç' : 'KDV dahil';
   const total = reads.reduce((sum, r) => sum + r.total, 0);
+  const netTotal = reads.reduce((sum, r) => sum + r.netTotal, 0);
   const partial = parseMoney(paidText);
-  const paidError = state === 'partial' && (partial === null || partial <= 0 || partial >= total) ? 'Toplamdan az, sıfırdan fazla bir tutar girin' : null;
+  const paidError = state === 'partial' && (partial === null || partial <= 0 || partial >= total) ? `KDV dahil toplamdan (${formatMoney(total)}) az, sıfırdan fazla bir tutar girin` : null;
   const paid = state === 'paid' ? total : state === 'unpaid' ? 0 : (partial ?? 0);
   const invalid = !!paidError || reads.some((r) => r.error || r.expiryError);
 
@@ -70,8 +93,10 @@ export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initia
     const items = lines.map((l, i) => ({
       productId: l.productId, quantity: reads[i].quantity!, unitPrice: reads[i].unitPrice!, totalPrice: reads[i].total, expiryDate: reads[i].expiryDate, batchNumber: l.batch,
     }));
-    const id = await run((db) => createPurchase(db, { items, branchId: chosenBranch ?? undefined, supplierId, invoiceNumber: invoice, paymentMethod: method, paidAmount: paid, day, description: note }));
-    if (id !== undefined) setSaved({ id, total, unpaid: total - paid });
+    const id = await run((db) => saveOnce(db, session.id, (tx) => createPurchase(tx, { items, branchId: chosenBranch ?? undefined, supplierId, invoiceNumber: invoice, paymentMethod: method, paidAmount: paid, day, description: note })));
+    if (id === undefined) return;
+    session.finish();
+    setSaved({ id, total, unpaid: total - paid });
   };
 
   if (saved) {
@@ -89,7 +114,7 @@ export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initia
     <Screen footer={lines.length > 0 ? (
       <>
         <View style={styles.row}>
-          <View style={styles.flex}><Txt variant="small">{branchName ? `${branchName} · ` : ''}{ids.length} ürün{lines.length > ids.length ? ` · ${lines.length} satır` : ''}</Txt><Txt variant="strong">Alış toplamı</Txt></View>
+          <View style={styles.flex}><Txt variant="small">{branchName ? `${branchName} · ` : ''}{ids.length} ürün{lines.length > ids.length ? ` · ${lines.length} satır` : ''}</Txt><Txt variant="strong">Alış toplamı (KDV dahil)</Txt>{excluded ? <Txt variant="small">KDV hariç {formatMoney(netTotal)} + KDV {formatMoney(total - netTotal)}</Txt> : null}</View>
           <Txt style={styles.total}>{formatMoney(total)}</Txt>
         </View>
         {tried && invalid ? <Txt variant="small" color={colors.danger} accessibilityLiveRegion="polite">Kırmızı işaretli alanları düzeltin.</Txt> : null}
@@ -97,9 +122,16 @@ export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initia
       </>
     ) : undefined}>
       <Stack.Screen options={{ title: 'Yeni alış' }} />
+      {resumed ? <ResumeNotes notes={resumed.notes} /> : null}
+      {lines.length === 0 ? <DraftOffers kind="purchase" onResume={onResume} /> : null}
       <ProductEntry price="purchase" onAdd={add} scanStatus={last ? `${last.name} · ${last.qty} ${last.unit}` : undefined}>
         {lines.length === 0 ? <EmptyState icon="bag-add-outline" title="Alınan ürünleri ekleyin" message="Barkod simgesiyle okutun veya ürün adını yazın." /> : null}
       </ProductEntry>
+      {lines.length > 0 ? (
+        <FieldShell label="Faturadaki fiyatları nasıl yazıyorsunuz?" hint={excluded ? 'Yazdığınız fiyatlara ürünün KDV oranı eklenir; alış KDV dahil kaydedilir.' : 'Yazdığınız fiyatlar olduğu gibi kaydedilir.'}>
+          <Segmented options={VAT_MODES} value={vatMode} onChange={changeVat} />
+        </FieldShell>
+      ) : null}
       {[...lines].reverse().map((line) => {
         const read = reads[lines.indexOf(line)];
         const product = live.data?.find((p) => p.id === line.productId);
@@ -114,7 +146,7 @@ export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initia
               <View style={styles.flex}>
                 <Txt variant="strong" numberOfLines={2}>{line.name}</Txt>
                 {part ? <Txt variant="small" color={colors.primary}>{part}</Txt> : null}
-                {product ? <Txt variant="small">{branches?.multi ? 'Toplam stok' : 'Stok'} {formatQty(product.stock_quantity, product.unit)} · Alış fiyatı {formatMoney(product.purchase_price)}</Txt> : null}
+                {product ? <Txt variant="small">{branches?.multi ? 'Toplam stok' : 'Stok'} {formatQty(product.stock_quantity, product.unit)} · Alış fiyatı {formatMoney(product.purchase_price)} (KDV dahil)</Txt> : null}
               </View>
               <IconButton name="close" label={`${name}: listeden çıkar`} color={colors.textMuted} onPress={() => remove(line.key)} />
             </View>
@@ -122,14 +154,21 @@ export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initia
               <Txt style={styles.flex}>Alınan miktar</Txt>
               <QtyStepper label={name} value={line.qty} unit={line.unit} invalid={read.quantity === null} onChange={(qty) => patch(line.key, { qty })} onRemove={() => remove(line.key)} />
             </View>
-            <View style={styles.fields}>
-              <View style={styles.flex}><MoneyField label="Birim alış fiyatı" accessibilityLabel={`${name}: birim alış fiyatı`} value={line.unitPrice} onChangeText={(unitPrice) => patch(line.key, { unitPrice, basis: 'unit' })} /></View>
-              <View style={styles.flex}><MoneyField label="Toplam tutar" accessibilityLabel={`${name}: toplam tutar`} value={line.total} onChangeText={(text) => patch(line.key, { total: text, basis: 'total' })} /></View>
+            <View style={styles.prices}>
+              <View style={styles.flex}><MoneyField label={`Birim (${vatNote})`} accessibilityLabel={`${name}: birim alış fiyatı, ${vatNote}`} value={line.unitPrice} onChangeText={(unitPrice) => patch(line.key, { unitPrice, basis: 'unit' })} /></View>
+              <View style={styles.flex}><MoneyField label={`Toplam (${vatNote})`} accessibilityLabel={`${name}: toplam tutar, ${vatNote}`} value={line.total} onChangeText={(text) => patch(line.key, { total: text, basis: 'total' })} /></View>
             </View>
             {read.error ? <Txt variant="small" color={colors.danger}>{read.error}</Txt> : null}
-            {read.rounded ? <Txt variant="small">Birim fiyat kuruşa yuvarlandı; toplam {formatMoney(read.total)} olarak kaydedilir.</Txt> : null}
+            {excluded && !read.error ? (
+              <View style={styles.converted}>
+                <Txt variant="small" style={styles.flex}>{vatLabel(line.vatRate)} KDV ile · birim {formatMoney(read.unitPrice!)}</Txt>
+                <Txt variant="strong">{formatMoney(read.total)}</Txt>
+              </View>
+            ) : null}
+            {read.rounded && !excluded ? <Txt variant="small">Birim fiyat kuruşa yuvarlandı; toplam {formatMoney(read.total)} olarak kaydedilir.</Txt> : null}
+            {!read.error && read.total === 0 ? <Txt variant="small">Bedelsiz ürün: ortalama maliyet düşer, kayıtlı alış fiyatı değişmez.</Txt> : null}
             {product && read.unitPrice !== null && !read.error && read.unitPrice >= effectivePrice(product) ? (
-              <Txt variant="small" color={colors.warningText}>Bu fiyatla kâr kalmaz; satış fiyatı {formatMoney(effectivePrice(product))}.</Txt>
+              <Txt variant="small" color={colors.warningText}>Bu fiyatla kâr kalmaz; KDV dahil satış fiyatı {formatMoney(effectivePrice(product))}.</Txt>
             ) : null}
             {dated ? (
               <>
@@ -154,7 +193,7 @@ export function PurchaseForm({ initial, initialSupplierId, onRestart }: { initia
             <Field label="Fatura no" value={invoice} onChangeText={setInvoice} autoCapitalize="characters" />
             <DateField label="Alış tarihi" value={day} max={toDay()} onChange={setDay} />
             <FieldShell label="Ödeme durumu"><Segmented options={STATES} value={state} onChange={setState} /></FieldShell>
-            {state === 'partial' ? <MoneyField label="Ödenen tutar" value={paidText} onChangeText={setPaidText} error={tried || paidText ? paidError : null} hint={paidError ? undefined : `Kalan borç ${formatMoney(total - paid)}`} /> : null}
+            {state === 'partial' ? <MoneyField label="Ödenen tutar (KDV dahil)" value={paidText} onChangeText={setPaidText} error={tried || paidText ? paidError : null} hint={paidError ? undefined : `KDV dahil toplam ${formatMoney(total)}, kalan borç ${formatMoney(total - paid)}`} /> : null}
             <SelectField label={state === 'unpaid' ? 'Planlanan ödeme yöntemi' : 'Ödeme yöntemi'} value={method} options={METHODS} onChange={setMethod} />
             <Field label="Açıklama" value={note} onChangeText={setNote} multiline />
           </Card>
@@ -176,5 +215,7 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   row: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   fields: { flexDirection: 'row', gap: spacing.sm },
+  prices: { flexDirection: 'row', gap: spacing.sm, alignItems: 'flex-end' },
+  converted: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, backgroundColor: colors.primarySoft, borderRadius: radius.sm, paddingHorizontal: spacing.md, paddingVertical: spacing.sm },
   total: { fontSize: 26, fontWeight: '700', color: colors.text, fontVariant: ['tabular-nums'] },
 });

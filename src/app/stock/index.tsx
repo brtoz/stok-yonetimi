@@ -20,9 +20,11 @@ const ACTIONS: { label: string; icon: IconName; href: Href }[] = [
   { label: 'Sayım', icon: 'clipboard-outline', href: '/stock/count' },
   { label: 'Hareketler', icon: 'swap-vertical-outline', href: '/stock/movements' },
 ];
-const FILTERS: { value: StockFilter; label: string }[] = [
+type Filter = StockFilter | 'passive';
+const FILTERS: { value: Filter; label: string }[] = [
   { value: 'all', label: 'Tümü' }, { value: 'critical', label: 'Kritik' }, { value: 'out', label: 'Tükendi' }, { value: 'in', label: 'Stokta olan' },
 ];
+const PASSIVE: (typeof FILTERS)[number] = { value: 'passive', label: 'Pasif' };
 
 export default function StockScreen() {
   const params = useLocalSearchParams<{ branch?: string }>();
@@ -30,10 +32,13 @@ export default function StockScreen() {
   const branches = useBranches();
   const branchId = branches?.multi && branch ? branch : undefined;
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<StockFilter>('all');
+  const [filter, setFilter] = useState<Filter>('all');
   const query = useDebounced(search);
   const { data: report } = useQuery((db) => getStockReport(db, branchId), [branchId]);
-  const { items, error, refresh, hasMore, loadMore } = usePaged((db, limit) => listProducts(db, { search: query, stock: filter, sort: 'name', limit, branchId }), [query, filter, branchId]);
+  const passive = filter === 'passive';
+  const passiveHint = report?.passiveCount ? `${report.passiveCount} pasif ürün dahil` : undefined;
+  const showPassive = passiveHint ? () => setFilter('passive') : undefined;
+  const { items, error, refresh, hasMore, loadMore } = usePaged((db, limit) => listProducts(db, { search: query, stock: passive ? 'in' : filter, archived: passive, sort: 'name', limit, branchId }), [query, filter, branchId]);
 
   return (
     <Screen scroll={false}>
@@ -53,14 +58,14 @@ export default function StockScreen() {
             <BranchFilter value={branch} onChange={setBranch} />
             {report ? (
               <StatGrid>
-                <StatCard label="Stok değeri (maliyet)" value={formatMoney(report.costValue)} icon="cube-outline" />
-                <StatCard label="Stok değeri (satış)" value={formatMoney(report.saleValue)} icon="pricetag-outline" tone="success" />
+                <StatCard label="Stok değeri (maliyet)" value={formatMoney(report.costValue)} icon="cube-outline" hint={passiveHint} onPress={showPassive} />
+                <StatCard label="Stok değeri (satış)" value={formatMoney(report.saleValue)} icon="pricetag-outline" tone="success" hint={passiveHint} onPress={showPassive} />
                 <StatCard label="Kritik seviyede" value={String(report.criticalCount)} icon="alert-circle-outline" tone="warning" hint={branchId ? 'Tüm şubelerin toplamına göre' : undefined} onPress={() => setFilter('critical')} />
                 <StatCard label="Tükendi" value={String(report.outCount)} icon="close-circle-outline" tone="danger" onPress={() => setFilter('out')} />
               </StatGrid>
             ) : null}
             <SearchBar value={search} onChangeText={setSearch} placeholder="Ürün adı veya barkod" />
-            <ChipRow>{FILTERS.map((f) => <Chip key={f.value} label={f.label} selected={f.value === filter} onPress={() => setFilter(f.value)} />)}</ChipRow>
+            <ChipRow>{(passiveHint || passive ? [FILTERS[0], PASSIVE, ...FILTERS.slice(1)] : FILTERS).map((f) => <Chip key={f.value} label={f.label} selected={f.value === filter} onPress={() => setFilter(f.value)} />)}</ChipRow>
           </View>
         }
         renderItem={({ item }) => (
@@ -74,7 +79,7 @@ export default function StockScreen() {
             </View>
             <View style={{ alignItems: 'flex-end', gap: 4 }}>
               <Txt variant="strong" style={{ fontVariant: ['tabular-nums'] }}>{formatQty(branchId ? item.branch_stock : item.stock_quantity, item.unit)}</Txt>
-              {branchId && item.branch_stock <= 0 && item.stock_quantity > 0 ? <Badge label="Bu şubede yok" tone="danger" />
+              {passive ? <Badge label="Pasif" /> : branchId && item.branch_stock <= 0 && item.stock_quantity > 0 ? <Badge label="Bu şubede yok" tone="danger" />
                 : stockStatus(item.stock_quantity, item.minimum_stock) !== 'ok' ? <StockBadge product={item} /> : null}
             </View>
           </Pressable>

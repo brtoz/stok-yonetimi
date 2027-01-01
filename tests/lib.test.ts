@@ -10,8 +10,8 @@ describe('sayılar', () => {
     ['1.234,56', 123456], ['1,234.56', 123456], ['1234,5', 123450], ['12.50', 1250], ['1.250', 125000], ['₺ 90', 9000],
     ['1.234.567', 123456700], ['-15,00 TL', -1500], [',5', 50], ['', null], ['abc', null], ['1,2,3', null], ['1,999', null], ['-', null],
   ])('parseMoney(%s) = %s', (text, expected) => expect(parseMoney(text)).toBe(expected));
-  it.each([['1,250', 1250], ['1.250', 1250], ['3', 3000], ['0,0005', null], ['1.234,5', 1234500]])('parseQty(%s) = %s', (text, expected) =>
-    expect(parseQty(text)).toBe(expected));
+  it.each([['1,250', 1250], ['1.250', 1250], ['3', 3000], ['0,0005', null], ['1.234,5', 1234500]])('parseQty(%s kg) = %s', (text, expected) =>
+    expect(parseQty(text, 'kg')).toBe(expected));
   it('biçimler', () => {
     expect(formatMoney(123456789)).toBe('₺1.234.567,89');
     expect(formatMoney(-5)).toBe('-₺0,05');

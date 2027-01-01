@@ -1,10 +1,12 @@
 import type { Db } from '@/db/types';
+import { syncBackdated } from '@/features/pos/service';
 import { collectNotifications, planNotifications, summarize } from '@/services/notifications';
 import { getSettings } from '@/services/settings';
 
 import { getPermission, present, reconcile } from './system';
 
 async function check(db: Db): Promise<void> {
+  await syncBackdated(db);
   const events = await collectNotifications(db);
   const { notificationsEnabled } = await getSettings(db);
   const allowed = notificationsEnabled && (await getPermission()) === 'granted';

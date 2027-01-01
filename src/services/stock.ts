@@ -89,6 +89,19 @@ export async function getBranchStock(db: Db, productId: number, branchId: number
   return row?.quantity ?? 0;
 }
 
+type CostRow = Pick<StockRow, 'stock_quantity' | 'avg_cost_x100' | 'purchase_price'>;
+/** Stok varken maliyet ortalamadır, bedelsiz malda 0 da olabilir. Alış fiyatı yalnızca dayanacak stok yokken kullanılır. */
+export const stockCost = (p: CostRow): number => (p.stock_quantity > 0 ? p.avg_cost_x100 : p.avg_cost_x100 || p.purchase_price * 100);
+/** Partisi bilinmeyen çıkışın değeri. `available` kadarı eldeki stoktan, kalanı (eksiye düşen pay) tahmini maliyetle. */
+function estimatedCost(p: CostRow, quantity: number, available: number): number {
+  const covered = Math.min(quantity, Math.max(0, available));
+  return covered * stockCost(p) + (quantity - covered) * (p.avg_cost_x100 || p.purchase_price * 100);
+}
+const batchCosts = async (tx: Db, productId: number): Promise<{ cost: number | null; low: number | null; high: number | null }> =>
+  (await tx.get<{ cost: number | null; low: number | null; high: number | null }>(
+    `SELECT CAST(ROUND(SUM(1.0 * remaining * unit_cost_x100) / SUM(remaining)) AS INTEGER) AS cost, MIN(unit_cost_x100) AS low, MAX(unit_cost_x100) AS high
+       FROM product_batches WHERE product_id = ? AND remaining > 0`, [productId]))!;
+
 /**
  * Stoku değiştiren TEK yer. Hareket kaydı, toplam ve şube stoku, ortalama maliyet
  * ve partiler birlikte güncellenir; mutlaka `db.tx` içinde çağrılmalıdır.
@@ -115,7 +128,7 @@ export async function applyMovement(tx: Db, input: MovementInput) {
   const newStock = stock + quantity;
   const branchStock = await getBranchStock(tx, productId, branchId);
   const newBranchStock = branchStock + quantity;
-  const fallbackCost = product.avg_cost_x100 || product.purchase_price * 100;
+  const fallbackCost = stockCost(product);
   let average = product.avg_cost_x100;
   let unitCost: number;
   let total: number;
@@ -164,22 +177,29 @@ export async function applyMovement(tx: Db, input: MovementInput) {
     }
     if (left > 0) {
       if (input.batchId !== undefined) throw new AppError(`${product.name}: bu partide yeterli miktar yok.`, 'insufficient_stock');
-      pieces.push({ quantity: left, unitCostX100: fallbackCost, batchNumber: null, expiryDate: null, originId: null });
-      weighted += left * fallbackCost;
+      const value = estimatedCost(product, left, stock - (out - left));
+      pieces.push({ quantity: left, unitCostX100: Math.round(value / left), batchNumber: null, expiryDate: null, originId: null });
+      weighted += value;
     }
 
     if (input.unitCostX100 !== undefined) {
       // Alış iptali: ortalamadan o alışın kendi maliyeti çıkarılır.
       unitCost = input.unitCostX100;
-      const remainingValue = stock * average - out * unitCost;
-      if (newStock > 0 && remainingValue > 0) average = Math.round(remainingValue / newStock);
+      if (newStock > 0) {
+        const rest = Math.round((stock * average - out * unitCost) / newStock);
+        // Arada satış olduysa kalan değer birkaç adede yığılabilir ya da hiç kalmaz (ör. bedelsiz alışın iptali).
+        // Eldeki hiçbir partinin maliyetinde olmayan sonuç yerine partilerin kendi maliyeti geçerlidir.
+        const { cost, low, high } = await batchCosts(tx, productId);
+        average = cost !== null && (rest < low! || rest > high!) ? cost : Math.max(0, rest);
+      }
       total = costTotal(out, unitCost);
     } else if (settings.costMethod === 'fifo') {
       unitCost = Math.round(weighted / out);
       total = Math.round(weighted / (QTY * 100));
     } else {
-      unitCost = fallbackCost;
-      total = costTotal(out, unitCost);
+      const value = estimatedCost(product, out, stock);
+      unitCost = Math.round(value / out);
+      total = Math.round(value / (QTY * 100));
     }
   }
 
@@ -216,9 +236,7 @@ export async function applyMovement(tx: Db, input: MovementInput) {
   }
   if (settings.costMethod === 'fifo' && newStock > 0) {
     // FIFO'da çıkış en eski partiden olur; stok değeri kalan partilerin kendi maliyetidir.
-    await tx.run(
-      `UPDATE products SET avg_cost_x100 = COALESCE((SELECT CAST(ROUND(SUM(1.0 * remaining * unit_cost_x100) / SUM(remaining)) AS INTEGER)
-         FROM product_batches WHERE product_id = products.id AND remaining > 0), avg_cost_x100) WHERE id = ?`, [productId]);
+    await tx.run('UPDATE products SET avg_cost_x100 = ? WHERE id = ?', [(await batchCosts(tx, productId)).cost ?? average, productId]);
   }
   return { movementId, unitCostX100: unitCost, costTotal: total, stockAfter: newStock, pieces };
 }
@@ -248,8 +266,8 @@ export const singlePiece = (quantity: number, unitCostX100: number, info: { expi
   quantity, unitCostX100, expiryDate: info.expiryDate || null, batchNumber: blankToNull(info.batchNumber), originId: null,
 });
 async function currentCost(tx: Db, productId: number): Promise<number> {
-  const p = await tx.get<{ avg_cost_x100: number; purchase_price: number }>('SELECT avg_cost_x100, purchase_price FROM products WHERE id = ?', [productId]);
-  return p ? p.avg_cost_x100 || p.purchase_price * 100 : 0;
+  const p = await tx.get<CostRow>('SELECT stock_quantity, avg_cost_x100, purchase_price FROM products WHERE id = ?', [productId]);
+  return p ? stockCost(p) : 0;
 }
 
 export type AdjustType = 'manual_in' | 'manual_out' | 'waste';

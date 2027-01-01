@@ -27,7 +27,7 @@ function BatchEditor({ batch, onClose }: { batch: Batch; onClose: () => void }) 
   const [number, setNumber] = useState(batch.batch_number ?? '');
   const [quantity, setQuantity] = useState(qtyToInput(batch.remaining));
   const { day, error } = readExpiry(expiry);
-  const qty = parseQty(quantity);
+  const qty = parseQty(quantity, batch.unit);
   const qtyError = qty === null || qty <= 0 ? 'Sıfırdan büyük bir miktar girin.'
     : !isFractional(batch.unit) && qty % 1000 ? `${batch.unit} birimi için tam sayı girin.`
     : qty > batch.remaining ? `Bu partide ${formatQty(batch.remaining, batch.unit)} var.` : null;

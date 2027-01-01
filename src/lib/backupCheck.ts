@@ -44,11 +44,43 @@ export async function validateBackup(raw: RawDriver): Promise<void> {
   if (SCHEMA_OBJECTS.some((name) => !present.has(name))) throw corrupt();
 }
 
+export interface DataSummary {
+  /** Aktif ürün */
+  products: number;
+  sales: number;
+  /** Pasifler dahil ürün + stok hareketi + tedarikçi; 0 ise telefonda henüz iş kaydı yoktur */
+  records: number;
+  firstRecordAt: number | null;
+  lastSaleAt: number | null;
+  /** Son kaydın girildiği an (geçmiş tarihli satışta da kaydın yapıldığı an) */
+  lastRecordAt: number | null;
+  /** `since` anından sonra girilen satış */
+  newSales: number;
+}
+export async function readSummary(raw: Pick<RawDriver, 'all'>, since = 0): Promise<DataSummary> {
+  const [row] = await raw.all<DataSummary>(
+    `SELECT (SELECT COUNT(*) FROM products WHERE is_active = 1) AS products,
+            (SELECT COUNT(*) FROM sales) AS sales,
+            (SELECT COUNT(*) FROM products) + (SELECT COUNT(*) FROM stock_movements) + (SELECT COUNT(*) FROM suppliers) AS records,
+            (SELECT MIN(created_at) FROM products) AS firstRecordAt,
+            (SELECT MAX(sale_at) FROM sales) AS lastSaleAt,
+            (SELECT MAX(at) FROM (
+               SELECT MAX(created_at) AS at FROM stock_movements UNION ALL SELECT MAX(updated_at) FROM products
+               UNION ALL SELECT MAX(created_at) FROM sales UNION ALL SELECT MAX(cancelled_at) FROM sales
+               UNION ALL SELECT MAX(created_at) FROM sale_returns UNION ALL SELECT MAX(created_at) FROM purchases
+               UNION ALL SELECT MAX(created_at) FROM suppliers UNION ALL SELECT MAX(created_at) FROM stock_counts
+               UNION ALL SELECT MAX(created_at) FROM day_closings UNION ALL SELECT MAX(created_at) FROM pos_reports)) AS lastRecordAt,
+            (SELECT COUNT(*) FROM sales WHERE created_at > ?) AS newSales`, [since]);
+  return row;
+}
+
 /**
- * Bu telefonun Google oturumunu, Drive durumunu ve bildirim iznini anlatan ayarlar. Yedekten alınmazlar:
+ * Bu telefonun Google oturumunu, Drive durumunu, yedek geçmişini ve bildirim iznini anlatan ayarlar. Yedekten alınmazlar:
  * başka telefona yüklenen yedek, orada verilmemiş bir izni ya da açılmamış bir oturumu varmış gibi göstermemelidir.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['notificationsEnabled', 'driveAuto', 'driveLastAt', 'driveLastError'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = [
+  'notificationsEnabled', 'driveAuto', 'driveLastAt', 'driveLastError', 'driveLastErrorCode', 'fileBackupAt', 'backupReminderDays', 'lastRestoreAt',
+];
 const deviceKeys = DEVICE_SETTINGS.map((k) => `'${k}'`).join(',');
 export const DEVICE_SETTINGS_SQL = `SELECT key, value FROM settings WHERE key IN (${deviceKeys})`;
 

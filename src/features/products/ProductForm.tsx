@@ -176,7 +176,7 @@ export function ProductForm({ initial: loaded, restored, settings, product, unit
         </Card>
       </Section>
 
-      <Section title="Fiyat">
+      <Section title="Fiyat (KDV dahil)">
         <Card style={styles.card}>
           <View style={styles.pair}>
             <View style={styles.flex}><MoneyField label="Alış fiyatı" value={form.purchase} onChangeText={(purchase) => set({ purchase })} error={errors.purchase} /></View>
@@ -240,7 +240,7 @@ function ProfitSummary({ input, invalid, product, settings, fifoCost }: {
 }) {
   if (invalid) return null;
   const basis = costBasis(product, input.purchasePrice, settings.costMethod, fifoCost);
-  if (basis.unitCost === 0) return <Txt variant="small">Kârı görmek için alış fiyatını girin.</Txt>;
+  if (basis.unitCost === 0 && input.purchasePrice === 0) return <Txt variant="small">Kârı görmek için alış fiyatını girin.</Txt>;
   const { profit, margin } = priceProfit({ sale: input.salePrice, discount: input.discountPrice ?? null, vatRate: input.vatRate }, basis.unitCost, settings.profitVat);
   const loss = profit < 0;
   return (

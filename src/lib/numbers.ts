@@ -1,4 +1,5 @@
 /* Para: tam sayı kuruş. Miktar: tam sayı binde bir. Kayan nokta yalnızca ara hesapta kullanılır. */
+import { isFractional } from '@/services/domain';
 
 export const QTY = 1000;
 
@@ -63,10 +64,30 @@ function parseScaled(input: string, decimals: number, loneDotIsThousands: boolea
 
 /** "1.234,56", "1234.5", "12" -> kuruş. Geçersizse null. */
 export const parseMoney = (input: string): number | null => parseScaled(input, 2, true);
-/** "1,250", "1.250" (kg) -> 1250. Tek nokta ondalık kabul edilir. */
-export const parseQty = (input: string): number | null => parseScaled(input, 3, false);
+/**
+ * Tek noktanın anlamı birime bağlıdır: "1.250" kg -> 1,25 kg; "1.000" adet -> 1000 adet.
+ * Tam sayılı birimde "1,000" iki türlü de okunabildiği için reddedilir.
+ */
+export function parseQty(input: string, unit: string): number | null {
+  const fractional = isFractional(unit);
+  if (!fractional && /,0{3}$/.test(input.trim()) && !input.includes('.')) return null;
+  return parseScaled(input, 3, !fractional);
+}
+/** Yeniden okutulan ürünün miktarı bir artar. Yazılmış ama okunamayan miktar silinip 1 yapılmaz; kullanıcı düzeltsin diye durur. */
+export function addOne(text: string, unit: string): string {
+  const value = parseQty(text, unit);
+  return value === null && text.trim() ? text : qtyToInput(Math.max(0, value ?? 0) + QTY);
+}
+/** Kesirli birimde "1.250" bin iki yüz elli diye de yazılmış olabilir; nasıl kaydedileceği alanın altında gösterilir. */
+export function qtyReading(input: string, unit: string): string | null {
+  if (!isFractional(unit) || !/^[1-9]\d{0,2}\.\d{3}$/.test(input.trim())) return null;
+  return `${formatQty(parseQty(input, unit)!, unit)} olarak kaydedilir`;
+}
 
 export const lineTotal = (quantity: number, unitPrice: number): number => Math.round((quantity * unitPrice) / QTY);
+/** KDV hariç tutarın KDV dahil karşılığı ve tersi; oran baz puandır. */
+export const addVat = (net: number, vatRate: number): number => Math.round((net * (10_000 + vatRate)) / 10_000);
+export const removeVat = (gross: number, vatRate: number): number => Math.round((gross * 10_000) / (10_000 + vatRate));
 export const costTotal = (quantity: number, unitCostX100: number): number =>
   Math.round((quantity * unitCostX100) / (QTY * 100));
 

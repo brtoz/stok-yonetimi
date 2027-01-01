@@ -4,12 +4,14 @@ import { AppState, Pressable, StyleSheet, View } from 'react-native';
 
 import type { Db } from '@/db/types';
 import { ActiveBranchBar } from '@/features/branches/ActiveBranchBar';
+import { DraftOffers } from '@/features/drafts/DraftOffers';
 import { NotificationBell } from '@/features/notifications/Bell';
 import { trendRange } from '@/features/reports/load';
 import { getStockByUnit, getTransferable, unitTotals } from '@/features/reports/queries';
 import { formatDay, toDay } from '@/lib/dates';
 import { formatMoney, formatPercent, formatQty } from '@/lib/numbers';
 import { listExpiring, type ExpiringBatch, type ExpiryStatus } from '@/services/batches';
+import { getBackupState } from '@/services/backupReminder';
 import { listBranches } from '@/services/branches';
 import { listProducts } from '@/services/products';
 import { getDashboard, getProductSales, getStockReport, getSalesSeries, type Bucket } from '@/services/reports';
@@ -49,6 +51,7 @@ async function load(db: Db, bucket: Bucket, wholeBusiness: boolean) {
     today, bucket, businessName: settings.businessName, method: methodNote(settings),
     multi: branches.length > 1, branchId,
     dashboard: await getDashboard(db, branchId),
+    backup: (await getBackupState(db, settings)).alert,
     // Tükenme ve kritik uyarısı işletmenin toplam stokuna bakar.
     stockAlerts: await getStockReport(db),
     transferable: active?.kind === 'branch' ? await getTransferable(db, active.id) : [],
@@ -85,6 +88,7 @@ export default function HomeScreen() {
     ...(stockAlerts.outCount ? [{ key: 'out', title: `${stockAlerts.outCount} ürün stokta yok`, subtitle: extra(data.outNames, stockAlerts.outCount), icon: 'close-circle-outline' as const, tone: 'danger' as const, href: '/products?stock=out' as Href }] : []),
     ...(transferable.length ? [{ key: 'transfer', title: `${transferable.length} ürün bu şubede bitti`, subtitle: `Başka şubede var: ${extra(transferable.slice(0, 3).join(', '), transferable.length)}`, icon: 'swap-horizontal-outline' as const, tone: 'warning' as const, href: '/transfer/new' as Href }] : []),
     ...(dashboard.criticalCount ? [{ key: 'critical', title: `${dashboard.criticalCount} ürün kritik seviyede`, subtitle: extra(data.criticalNames, dashboard.criticalCount), icon: 'warning-outline' as const, tone: 'warning' as const, href: '/products?stock=critical' as Href }] : []),
+    ...(data.backup ? [{ key: 'backup', title: data.backup.title, subtitle: data.backup.subtitle, icon: 'cloud-offline-outline' as const, tone: 'warning' as const, href: '/settings/backup' as Href }] : []),
     ...(dashboard.unresolvedPos ? [{ key: 'pos', title: `${dashboard.unresolvedPos} POS kaydı çözülmedi`, subtitle: 'Eşleşmeyen kayıtları kontrol edin', icon: 'card-outline' as const, tone: 'warning' as const, href: '/pos' as Href }] : []),
   ];
 
@@ -104,6 +108,7 @@ export default function HomeScreen() {
         </View>
       ) : null}
       {error ? <Notice tone="danger" text={error} /> : null}
+      <DraftOffers />
 
       {dashboard.productCount === 0 ? (
         <Card>
@@ -135,7 +140,7 @@ export default function HomeScreen() {
         ) : null}
         <StatCard label="Ürün çeşidi" value={formatQty(dashboard.productCount * 1000)} icon="pricetags-outline" onPress={() => router.push('/products')} />
         <StatCard label={units.length > 1 ? 'Toplam stok (birimler karışık)' : 'Toplam stok'} value={units.length > 1 ? formatQty(dashboard.stockQuantity) : unitTotals(units)}
-          hint={units.length > 1 ? unitTotals(units) : undefined} icon="cube-outline" onPress={() => router.push('/stock')} />
+          hint={[units.length > 1 && unitTotals(units), dashboard.passiveCount && `${dashboard.passiveCount} pasif ürün dahil`].filter(Boolean).join('\n') || undefined} icon="cube-outline" onPress={() => router.push('/stock')} />
       </StatGrid>
 
       {dashboard.productCount > 0 ? (

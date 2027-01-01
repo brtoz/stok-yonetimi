@@ -2,6 +2,7 @@ import type { Db } from '@/db/types';
 import { addDays, formatDay, fromDay, toDay, type Day } from '@/lib/dates';
 import { formatMoney, formatQty } from '@/lib/numbers';
 
+import { getBackupState } from './backupReminder';
 import { daysUntil } from './batches';
 import { getSettings, updateSettings, type Settings } from './settings';
 
@@ -14,7 +15,7 @@ import { getSettings, updateSettings, type Settings } from './settings';
  * aynı durum yeniden oluşursa yeniden bildirilir.
  */
 
-export type NotificationKind = 'critical' | 'out' | 'expiry_soon' | 'expiry_today' | 'day_end' | 'pos' | 'price';
+export type NotificationKind = 'critical' | 'out' | 'expiry_soon' | 'expiry_today' | 'day_end' | 'pos' | 'price' | 'backup';
 export interface AppNotification {
   id: number;
   kind: NotificationKind;
@@ -29,11 +30,12 @@ interface Candidate { key: string; kind: NotificationKind; title: string; body: 
 /** Türün ayarlardaki açma/kapama anahtarı */
 export const KIND_SETTING = {
   critical: 'notifyCritical', out: 'notifyOut', expiry_soon: 'notifyExpirySoon', expiry_today: 'notifyExpiryToday',
-  day_end: 'notifyDayEnd', pos: 'notifyPos', price: 'notifyPrice',
+  day_end: 'notifyDayEnd', pos: 'notifyPos', price: 'notifyPrice', backup: 'notifyBackup',
 } as const satisfies Record<NotificationKind, keyof Settings>;
 /** Oluştuğu anda gönderilenler; diğerleri seçilen saatte gelir. */
 const IMMEDIATE: NotificationKind[] = ['out', 'critical', 'price'];
 
+const BACKUP_ROUTE = '/settings/backup';
 const KEEP_DAYS = 90;
 const PRICE_MARK = 'notify.price';
 const FIRST_PRICE_SOURCE = 'İlk kayıt';
@@ -147,6 +149,11 @@ async function currentStates(db: Db, settings: Settings, now: number): Promise<C
       list.push({ key: `dayend:${day}`, kind: 'day_end', route: '/day-end', title: 'Gün sonu alınmadı', body: `${formatDay(day)} için satış ve kasa özetini kontrol edin.` });
     }
   }
+
+  if (on('backup')) {
+    const { alert, period } = await getBackupState(db, settings, now);
+    if (alert) list.push({ key: `backup:${alert.kind}:${period}`, kind: 'backup', route: BACKUP_ROUTE, title: alert.title, body: alert.subtitle });
+  }
   return list;
 }
 
@@ -224,10 +231,10 @@ export function saveNotificationSettings(db: Db, patch: Partial<Settings>, now: 
 
 /* ---------- Telefon bildirimi metinleri ---------- */
 
-export type Channel = 'stock' | 'expiry' | 'dayend' | 'pos' | 'price';
+export type Channel = 'stock' | 'expiry' | 'dayend' | 'pos' | 'price' | 'backup';
 export interface PushMessage { title: string; body: string; route: string; channel: Channel }
 
-const CHANNELS: Record<NotificationKind, Channel> = { critical: 'stock', out: 'stock', expiry_soon: 'expiry', expiry_today: 'expiry', day_end: 'dayend', pos: 'pos', price: 'price' };
+const CHANNELS: Record<NotificationKind, Channel> = { critical: 'stock', out: 'stock', expiry_soon: 'expiry', expiry_today: 'expiry', day_end: 'dayend', pos: 'pos', price: 'price', backup: 'backup' };
 const nameList = (names: string[], max = 4) => (names.length > max ? `${names.slice(0, max).join(', ')} ve ${names.length - max} ürün daha` : names.join(', '));
 
 /** Aynı anda oluşan olayları tek bildirimde toplar; anında gönderilecek bir şey yoksa null. */
@@ -309,6 +316,18 @@ export async function planNotifications(db: Db, now: number = Date.now()): Promi
       if (!upcoming(day, settings.dayEndTime) || (i === 0 && (await isDayClosed(db, day)))) continue;
       plan.push({ id: `dayend:${day}`, at: timeOn(day, settings.dayEndTime), channel: 'dayend', route: '/day-end', title: 'Gün sonu raporunu alın', body: 'Günün satış ve kasa özetini kontrol edip kaydedin.' });
     }
+  }
+  if (settings.notifyBackup) {
+    const { next } = await getBackupState(db, settings, now);
+    const nextDay = (at: number) => (timeOn(toDay(at), settings.notifyTime) > at ? toDay(at) : addDays(toDay(at), 1));
+    const backup = (day: Day, title: string, body: string) => {
+      plan.push({ id: `backup:${day}`, at: timeOn(day, settings.notifyTime), channel: 'backup', route: BACKUP_ROUTE, title, body });
+    };
+    // POS gibi: süren uyarı, kullanıcı görene kadar günde bir hatırlatılır.
+    const unread = await db.get<{ title: string; body: string }>(
+      "SELECT title, body FROM notifications WHERE kind = 'backup' AND instr(dedupe_key, '~') = 0 AND read_at IS NULL AND cleared_at IS NULL ORDER BY id DESC");
+    if (unread) backup(nextDay(now), unread.title, unread.body);
+    else if (next) backup(nextDay(next.at), 'Yedek alma zamanı', next.text);
   }
   return plan;
 }

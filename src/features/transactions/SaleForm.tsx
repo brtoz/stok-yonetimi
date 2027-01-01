@@ -2,36 +2,54 @@ import { router, Stack, usePreventRemove } from 'expo-router';
 import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
-import { formatMoney, formatQty, moneyToInput, parseQty, qtyToInput, QTY } from '@/lib/numbers';
+import { addOne, formatMoney, formatQty, moneyToInput } from '@/lib/numbers';
+import { formatDay, formatDayShort, formatTime, toDay } from '@/lib/dates';
 import { ActiveBranchBar } from '@/features/branches/ActiveBranchBar';
+import { DraftOffers, ResumeNotes } from '@/features/drafts/DraftOffers';
+import type { Resumed } from '@/features/drafts/resume';
+import { SALE_DRAFT, type SaleDraft } from '@/features/drafts/types';
+import { confirmLeave, useDraft } from '@/features/drafts/useDraft';
 import { getExpiredQuantities } from '@/services/batches';
+import { PAYMENT_LABELS } from '@/services/domain';
 import { effectivePrice, type Product } from '@/services/products';
-import { createSale } from '@/services/sales';
+import { saveOnce } from '@/services/drafts';
+import { createSale, getBackdateWarnings } from '@/services/sales';
 import { getSettings } from '@/services/settings';
 import { colors, spacing } from '@/theme';
 import { Button, Card, Chip, confirm, EmptyState, IconButton, InfoRow, MoneyField, Notice, ProductImage, Screen, Txt, useAction, useBranches, useQuery } from '@/ui';
 
 import { readCart, type CartLine, type DiscountKind } from './cart';
+import { BACKDATE_NOW, readMoment, referenceFor, type ExpectedSale, type MomentInput } from './moment';
+import { MomentField } from './MomentField';
 import { DiscountInput, Expander, QtyStepper, ResultView } from './parts';
+import { initialPayment, type PaymentDraft } from './payment';
 import { PaymentStep, type PaymentResult } from './PaymentStep';
 import { ProductEntry } from './ProductEntry';
 import { getProducts, listFrequentProducts } from './queries';
 
 const newLine = (p: Product): CartLine => ({
-  productId: p.id, name: p.name, unit: p.unit, qty: '1', price: moneyToInput(effectivePrice(p)), discount: '', discountKind: 'amount',
+  productId: p.id, name: p.name, unit: p.unit, qty: '1', price: moneyToInput(effectivePrice(p)), discount: '', discountKind: 'amount', listPrice: effectivePrice(p),
 });
 
-export function SaleForm({ initial, initialBranchId, onRestart }: { initial?: Product; initialBranchId: number; onRestart: () => void }) {
+export function SaleForm({ initial, initialBranchId, initialMoment = BACKDATE_NOW, expected: linked, scope, resumed, onResume, onRestart }: {
+  initial?: Product; initialBranchId: number; initialMoment?: MomentInput; /** Mutabakattaki karşılıksız POS satırı */ expected?: ExpectedSale;
+  scope: string; resumed?: Resumed<SaleDraft>; onResume: (id: string) => void; onRestart: () => void;
+}) {
+  const draft = resumed?.content;
+  const expected = draft ? draft.expected : linked;
   // Satış, açıldığı şubeye yazılır; etkin şube arkada değişse de sepet şube değiştirmez.
-  const [branchId, setBranchId] = useState(initialBranchId);
-  const [lines, setLines] = useState<CartLine[]>(() => (initial ? [newLine(initial)] : []));
+  const [branchId, setBranchId] = useState(draft?.branchId ?? initialBranchId);
+  const [lines, setLines] = useState<CartLine[]>(() => draft?.lines ?? (initial ? [newLine(initial)] : []));
   const [lastAdded, setLastAdded] = useState<number | null>(null);
   const [editing, setEditing] = useState<number | null>(null);
-  const [discount, setDiscount] = useState('');
-  const [discountKind, setDiscountKind] = useState<DiscountKind>('amount');
+  const [discount, setDiscount] = useState(draft?.discount ?? '');
+  const [discountKind, setDiscountKind] = useState<DiscountKind>(draft?.discountKind ?? 'amount');
+  const [payment, setPayment] = useState<PaymentDraft | null>(draft?.payment ?? null);
   const [step, setStep] = useState<'cart' | 'payment'>('cart');
   const [leaving, setLeaving] = useState(false);
-  const [saved, setSaved] = useState<{ id: number; total: number; change: number } | null>(null);
+  const [saved, setSaved] = useState<{ id: number; total: number; change: number; at?: number; closed?: 'all' | 'branch' | null } | null>(null);
+  const [moment, setMoment] = useState(draft?.moment ?? initialMoment);
+  const session = useDraft(SALE_DRAFT, scope, resumed?.id, lines.length > 0 ? { branchId, lines, discount, discountKind, moment, expected, payment } : null);
   const { busy, run } = useAction();
   const branches = useBranches();
   const branchName = branches?.multi ? branches.branches.find((b) => b.id === branchId)?.name : undefined;
@@ -41,17 +59,19 @@ export function SaleForm({ initial, initialBranchId, onRestart }: { initial?: Pr
   const live = useQuery(async (db) => ({
     products: await getProducts(db, ids, branchId), expired: await getExpiredQuantities(db, ids, branchId), allowNegative: (await getSettings(db)).allowNegativeStock,
   }), [ids.join(), branchId]);
+  const { past, at, error: momentError } = readMoment(moment);
+  const backdate = useQuery(async (db) => (at === undefined ? null : getBackdateWarnings(db, { at, branchId, productIds: ids })), [at, branchId, ids.join()]).data;
   const frequent = useQuery((db) => listFrequentProducts(db));
 
   usePreventRemove(lines.length > 0 && !saved && !leaving, ({ repeat }) => {
-    if (step === 'payment') return setStep('cart');
-    void confirm({ title: 'Satıştan çıkılsın mı?', message: 'Sepetteki ürünler kaydedilmedi ve silinecek.', confirmLabel: 'Çık', cancelLabel: 'Satışa dön', destructive: true })
+    if (step === 'payment') { setPayment(null); return setStep('cart'); }
+    void confirmLeave(session, { title: 'Satıştan çıkılsın mı?', message: 'Sepet henüz kaydedilmedi.', stay: 'Satışa dön' })
       .then((ok) => { if (ok) { setLeaving(true); repeat(); } });
   });
 
   const add = (product: Product) => {
     setLines((all) => all.some((l) => l.productId === product.id)
-      ? all.map((l) => (l.productId === product.id ? { ...l, qty: qtyToInput(Math.max(0, parseQty(l.qty) ?? 0) + QTY) } : l))
+      ? all.map((l) => (l.productId === product.id ? { ...l, qty: addOne(l.qty, l.unit) } : l))
       : [...all, newLine(product)]);
     setLastAdded(product.id);
   };
@@ -75,29 +95,53 @@ export function SaleForm({ initial, initialBranchId, onRestart }: { initial?: Pr
   const expiredOf = (id: number) => live.data?.expired.get(id) ?? 0;
   const short = cart.items.filter((i) => shortage(i.productId, i.quantity));
   const blocked = short.length > 0 && !live.data?.allowNegative;
-  const ready = cart.valid && !blocked;
+  const ready = cart.valid && !blocked && !momentError;
+  const pastDay = at === undefined ? '' : formatDay(toDay(at));
+  const pastNotes = at === undefined ? [] : [
+    'Stok şimdi düşer, maliyet bugünkü maliyetle hesaplanır.',
+    backdate?.closed && `${pastDay} gün sonu${backdate.closed === 'branch' && branchName ? ` (${branchName})` : ''} arşivlenmiş. Arşiv değişmez; kayıttan sonra yeni revizyon alabilirsiniz.`,
+    backdate?.counted.length && `${backdate.counted.join(', ')} bu tarihten sonra eksik sayılmış. Eksik bu satıştan kaynaklandıysa stok ikinci kez düşer; kayıttan sonra stoku düzeltin.`,
+  ].filter((note): note is string => !!note);
+  const pastText = at === undefined ? '' : [`Satış ${pastDay} ${formatTime(at)} olarak kaydedilecek.`, ...pastNotes].join(' ');
+  const elsewhere = !!expected && (expected.branchId !== branchId || (!momentError && expected.day !== toDay(at)));
+  const gap = expected ? totals.total - expected.amount : 0;
 
   const save = async ({ payments, note, change }: PaymentResult) => {
-    const id = await run((db) => createSale(db, { branchId, items: cart.items, discount: cart.discount, payments, note }));
-    if (id !== undefined) setSaved({ id, total: totals.total, change });
+    const id = await run((db) => saveOnce(db, session.id, (tx) => createSale(tx, { branchId, at, items: cart.items, discount: cart.discount, payments, note })));
+    if (id === undefined) return;
+    session.finish();
+    setSaved({ id, total: totals.total, change, at, closed: backdate?.closed });
   };
-  const quickPay = (method: 'cash' | 'credit_card') =>
-    void save({ payments: totals.total > 0 ? [{ method, amount: totals.total }] : [], note: '', change: 0 });
+  const quickPay = async (method: 'cash' | 'credit_card') => {
+    if (at !== undefined && !(await confirm({
+      title: `${pastDay} ${formatTime(at)} tarihine yazılsın mı?`, confirmLabel: 'Kaydet',
+      message: [`${formatMoney(totals.total)}, ${PAYMENT_LABELS[method].toLocaleLowerCase('tr')}.`, gap ? `POS tutarından ${formatMoney(Math.abs(gap))} ${gap > 0 ? 'fazla' : 'eksik'}.` : '', ...pastNotes].filter(Boolean).join('\n\n'),
+    }))) return;
+    await save({ payments: totals.total > 0 ? [{ method, amount: totals.total, reference: referenceFor(expected, method) }] : [], note: '', change: 0 });
+  };
 
   if (saved) {
+    const savedDay = saved.at === undefined ? undefined : toDay(saved.at);
+    const back = () => {
+      if (router.canGoBack()) router.back();
+      else router.replace({ pathname: '/pos/[day]', params: { day: expected!.day, branch: expected!.branchId } });
+    };
     return (
       <>
         <Stack.Screen options={{ title: 'Satış tamamlandı' }} />
         <ResultView title="Satış kaydedildi" amount={saved.total} highlight={saved.change > 0 ? { label: 'Para üstü', value: formatMoney(saved.change) } : undefined} message={branchName ? `${branchName} stoku güncellendi.` : 'Stok güncellendi.'}
-          again={{ label: 'Yeni satış', onPress: onRestart }} view={{ label: 'Satışı görüntüle', onPress: () => router.replace(`/sale/${saved.id}`) }} />
+          notice={saved.at === undefined ? undefined : `${formatDay(savedDay!)} ${formatTime(saved.at)} tarihine yazıldı.${saved.closed ? ' O günün gün sonu arşivi değişmedi.' : ''}`}
+          extra={saved.closed ? { label: 'O günün gün sonunu yeniden al', onPress: () => router.replace({ pathname: '/day-end', params: { day: savedDay, ...(saved.closed === 'branch' ? { branch: branchId } : {}) } }) } : undefined}
+          again={expected ? { label: 'Mutabakata dön', icon: 'arrow-back', onPress: back } : { label: 'Yeni satış', onPress: onRestart }} view={{ label: 'Satışı görüntüle', onPress: () => router.replace(`/sale/${saved.id}`) }} />
       </>
     );
   }
-  if (step === 'payment') {
+  if (step === 'payment' && payment) {
     return (
       <>
         <Stack.Screen options={{ title: 'Ödeme' }} />
-        <PaymentStep total={totals.total} branchName={branchName} busy={busy} onSubmit={(result) => void save(result)} />
+        <PaymentStep value={payment} onChange={setPayment} total={totals.total} branchName={branchName} busy={busy} expected={expected}
+          past={at === undefined ? undefined : { day: formatDayShort(toDay(at)), text: pastText }} onSubmit={(result) => void save(result)} />
       </>
     );
   }
@@ -108,6 +152,7 @@ export function SaleForm({ initial, initialBranchId, onRestart }: { initial?: Pr
   const last = lines.find((l) => l.productId === lastAdded);
   const warning = blocked ? 'Stoku yetersiz ürünün miktarını azaltın veya stoku tamamlayın.'
     : !cart.valid ? 'Kırmızı işaretli alanları düzeltin.'
+      : momentError ? momentError
       : short.length > 0 ? 'Stok yetersiz; kaydederseniz stok eksiye düşer.'
         : ids.some(expiredOf) ? 'Sepette son kullanma tarihi geçmiş stoku olan ürün var.' : null;
   return (
@@ -116,20 +161,32 @@ export function SaleForm({ initial, initialBranchId, onRestart }: { initial?: Pr
         <View style={styles.footerTotal}>
           <View style={styles.flex}>
             <Txt variant="small">{branchName ? `${branchName} · ` : ''}{lines.length} ürün{totals.discountTotal > 0 ? ` · İndirim ${formatMoney(totals.discountTotal)}` : ''}</Txt>
-            <Txt variant="strong">Genel toplam</Txt>
+            {at === undefined ? <Txt variant="strong">Genel toplam</Txt> : <Txt variant="strong" color={colors.warningText}>{formatDayShort(toDay(at))} {formatTime(at)}</Txt>}
           </View>
           <Txt style={styles.total}>{formatMoney(totals.total)}</Txt>
         </View>
         {warning ? <Txt variant="small" color={ready ? colors.warningText : colors.danger} accessibilityLiveRegion="polite">{warning}</Txt> : null}
         <View style={styles.row}>
-          <Button title="Nakit" icon="cash-outline" loading={busy} disabled={!ready} onPress={() => quickPay('cash')} style={styles.flex} />
-          <Button title="Kredi kartı" icon="card-outline" loading={busy} disabled={!ready} onPress={() => quickPay('credit_card')} style={styles.flex} />
+          <Button kind={expected?.method && expected.method !== 'cash' ? 'secondary' : 'primary'} title="Nakit" icon="cash-outline" loading={busy} disabled={!ready} onPress={() => void quickPay('cash')} style={styles.flex} />
+          <Button kind={expected?.method && expected.method !== 'credit_card' ? 'secondary' : 'primary'} title="Kredi kartı" icon="card-outline" loading={busy} disabled={!ready} onPress={() => void quickPay('credit_card')} style={styles.flex} />
         </View>
-        <Button kind="secondary" title="Para üstü, bölünmüş ve diğer ödemeler" disabled={!ready || busy} onPress={() => setStep('payment')} />
+        <Button kind="secondary" title="Para üstü, bölünmüş ve diğer ödemeler" disabled={!ready || busy} onPress={() => { setPayment(payment ?? initialPayment(expected, totals.total)); setStep('payment'); }} />
       </>
     ) : undefined}>
-      <Stack.Screen options={{ title: 'Yeni satış' }} />
+      <Stack.Screen options={{ title: past ? 'Geçmiş tarihli satış' : 'Yeni satış' }} />
       <ActiveBranchBar label="Satışın yapıldığı şube" value={branchId} beforeChange={confirmBranch} onChange={setBranchId} />
+      {resumed ? <ResumeNotes notes={resumed.notes} /> : null}
+      {lines.length === 0 ? <DraftOffers kind="sale" expected={expected} onResume={onResume} /> : null}
+      {past ? <Notice tone="warning" icon="calendar-outline" text={pastText || `Satış ${formatDay(moment.day || toDay())} gününe kaydedilecek. Saati aşağıdaki Tarih alanına yazın.`} /> : null}
+      {expected ? (
+        <Card>
+          <InfoRow label="POS tutarı" value={formatMoney(expected.amount)} strong />
+          <InfoRow label="Sepet" value={formatMoney(totals.total)} />
+          {lines.length > 0 ? <InfoRow label="Fark" value={formatMoney(gap)} color={gap ? colors.danger : colors.success} /> : null}
+          {elsewhere ? <Txt variant="small" color={colors.danger}>Tarih veya şube POS satırından farklı; bu hâliyle eşleşmez.</Txt> : null}
+          {expected.timeMissing && past && momentError ? <Txt variant="small" color={colors.warningText}>POS raporunda saat yok. Satışın yaklaşık saatini aşağıya yazın.</Txt> : null}
+        </Card>
+      ) : null}
       <ProductEntry price="sale" branchId={branchId} onAdd={add}
         scanStatus={last ? `${last.name} · ${last.qty} ${last.unit}${expiredOf(last.productId) ? ' · SKT’si geçmiş stok var!' : ''} · Toplam ${formatMoney(totals.total)}` : undefined}>
         {lines.length === 0 ? (
@@ -197,6 +254,13 @@ export function SaleForm({ initial, initialBranchId, onRestart }: { initial?: Pr
           {totals.discountTotal > 0 ? <InfoRow label="Toplam indirim" value={formatMoney(-totals.discountTotal)} color={colors.success} /> : null}
           <Expander title="Sepete indirim uygula" value={cart.discount > 0 ? formatMoney(-cart.discount) : undefined} initiallyOpen={discount !== ''}>
             <DiscountInput label="Sepet indirimi" text={discount} kind={discountKind} error={cart.discountError} onChange={(text, kind) => { setDiscount(text); setDiscountKind(kind); }} />
+          </Expander>
+        </Card>
+      ) : null}
+      {lines.length > 0 || past ? (
+        <Card>
+          <Expander title="Tarih" value={at === undefined ? (past ? 'Saati yazın' : 'Bugün, şimdi') : `${formatDayShort(toDay(at))} ${formatTime(at)}`} initiallyOpen={past}>
+            <MomentField value={moment} error={momentError} onChange={setMoment} />
           </Expander>
         </Card>
       ) : null}

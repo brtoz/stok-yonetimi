@@ -45,7 +45,7 @@ function ReturnForm({ sale, items, defaultMethod }: { sale: Sale; items: SaleIte
   const lines = items.map((item) => {
     const left = item.quantity - item.returned_quantity;
     const text = qty[item.id] ?? '0';
-    const empty = !text.trim() || parseQty(text) === 0;
+    const empty = !text.trim() || parseQty(text, item.unit) === 0;
     const quantity = empty ? 0 : readQty(text, item.unit);
     const error = quantity === null ? 'Geçerli bir miktar girin' : quantity > left ? `En fazla ${formatQty(left, item.unit)} iade alınabilir` : null;
     const amount = error || !quantity ? 0 : refundShare(item.total_price, item.quantity, item.returned_quantity, quantity);

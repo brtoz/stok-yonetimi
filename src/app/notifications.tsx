@@ -16,6 +16,7 @@ const LOOK: Record<NotificationKind, { icon: IconName; tone: Tone }> = {
   day_end: { icon: 'moon-outline', tone: 'primary' },
   pos: { icon: 'card-outline', tone: 'warning' },
   price: { icon: 'pricetag-outline', tone: 'primary' },
+  backup: { icon: 'cloud-offline-outline', tone: 'warning' },
 };
 
 export default function NotificationsScreen() {
@@ -48,7 +49,7 @@ export default function NotificationsScreen() {
               <Button kind="danger" title="Temizle" disabled={busy} onPress={() => void clear()} style={styles.action} />
             </View>
           ) : undefined}
-          ListEmptyComponent={<EmptyState icon="notifications-outline" title="Bildirim yok" message="Biten veya azalan stok, yaklaşan son kullanma tarihleri ve eşleşmeyen POS kayıtları burada listelenir." />}
+          ListEmptyComponent={<EmptyState icon="notifications-outline" title="Bildirim yok" message="Biten veya azalan stok, yaklaşan son kullanma tarihleri, eşleşmeyen POS kayıtları ve geciken yedekler burada listelenir." />}
           ListFooterComponent={items.length ? <ListFooter hasMore={hasMore} /> : undefined}
           renderItem={({ item, index }) => {
             const { icon, tone } = LOOK[item.kind];

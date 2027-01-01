@@ -1,4 +1,4 @@
-import { lineTotal, parseMoney, parseQty, QTY, qtyToInput } from '@/lib/numbers';
+import { addVat, lineTotal, parseMoney, parseQty, QTY, qtyToInput } from '@/lib/numbers';
 import { isFractional } from '@/services/domain';
 import { calculateCart, type SaleLineInput } from '@/services/sales';
 
@@ -11,6 +11,8 @@ export interface CartLine {
   price: string;
   discount: string;
   discountKind: DiscountKind;
+  /** Eklendiği andaki kayıtlı satış fiyatı; yarım kalan satışta değişikliği göstermek için */
+  listPrice?: number;
 }
 
 /** Boş metin indirim yok demektir; geçersizse veya tutarı aşıyorsa null. */
@@ -24,17 +26,17 @@ export function readDiscount(text: string, kind: DiscountKind, base: number): nu
 
 /** Geçerli, birime uygun ve pozitif miktar; değilse null. */
 export function readQty(text: string, unit: string): number | null {
-  const value = parseQty(text);
+  const value = parseQty(text, unit);
   return value === null || value <= 0 || (!isFractional(unit) && value % QTY !== 0) ? null : value;
 }
 export const qtyError = (text: string, unit: string): string | null =>
-  readQty(text, unit) !== null ? null : !isFractional(unit) && (parseQty(text) ?? 0) > 0 ? `${unit} için tam sayı girin` : 'Geçerli bir miktar girin';
+  readQty(text, unit) !== null ? null : !isFractional(unit) && (parseQty(text, unit) ?? 0) > 0 ? `${unit} için tam sayı girin` : 'Geçerli bir miktar girin';
 
 /** Kesirli birimlerde 100 g'lık, diğerlerinde birer adım. */
 export const qtyStep = (unit: string): number => (isFractional(unit) ? QTY / 10 : QTY);
 export function stepQty(text: string, unit: string, direction: 1 | -1): string {
   const step = qtyStep(unit);
-  return qtyToInput(Math.max(step, (parseQty(text) ?? 0) + direction * step));
+  return qtyToInput(Math.max(step, (parseQty(text, unit) ?? 0) + direction * step));
 }
 
 export function readCart(lines: CartLine[], discountText: string, discountKind: DiscountKind) {
@@ -77,14 +79,23 @@ export interface PurchaseLine {
   /** En son hangi alan elle girildi? Diğeri ondan hesaplanır. */
   basis: 'unit' | 'total';
 }
-/** Toplamdan girilince satır tutarı faturadakiyle aynı kalır; yalnızca birim fiyat kuruşa yuvarlanır. */
-export function readPurchaseLine(line: PurchaseLine) {
+/**
+ * Toplamdan girilince satır tutarı faturadakiyle aynı kalır; yalnızca birim fiyat kuruşa yuvarlanır.
+ * `addedVat` verilirse girilen tutarlar KDV hariçtir: `unitPrice` ve `total` yine KDV dahil döner.
+ */
+export function readPurchaseLine(line: PurchaseLine, addedVat = 0) {
   const quantity = readQty(line.qty, line.unit);
   const entered = parseMoney(line.basis === 'unit' ? line.unitPrice : line.total);
   const amount = entered !== null && entered >= 0 ? entered : null;
-  const unitPrice = amount === null ? null : line.basis === 'unit' ? amount : quantity ? Math.round((amount * QTY) / quantity) : null;
-  const fromUnit = unitPrice !== null && quantity ? lineTotal(quantity, unitPrice) : 0;
-  const total = line.basis === 'total' && quantity && amount !== null ? amount : fromUnit;
-  const error = quantity === null ? qtyError(line.qty, line.unit) : unitPrice === null ? 'Geçerli bir fiyat girin' : null;
-  return { quantity, unitPrice, total, error, rounded: line.basis === 'total' && !error && total !== fromUnit };
+  const netUnit = amount === null ? null : line.basis === 'unit' ? amount : quantity ? Math.round((amount * QTY) / quantity) : null;
+  const fromUnit = netUnit !== null && quantity ? lineTotal(quantity, netUnit) : 0;
+  const netTotal = line.basis === 'total' && quantity && amount !== null ? amount : fromUnit;
+  const error = quantity === null ? qtyError(line.qty, line.unit) : netUnit === null ? 'Geçerli bir fiyat girin' : null;
+  // KDV satır tutarına eklenir, faturadaki gibi; birim fiyat bu toplamla uyuşmak zorundadır.
+  const total = addVat(netTotal, addedVat);
+  let unitPrice = netUnit === null ? null : addVat(netUnit, addedVat);
+  if (addedVat && quantity && unitPrice !== null && (line.basis === 'total' || Math.abs(total * QTY - quantity * unitPrice) > (quantity + QTY) / 2)) {
+    unitPrice = Math.round((total * QTY) / quantity);
+  }
+  return { quantity, unitPrice, total, netUnit, netTotal, error, rounded: line.basis === 'total' && !error && netTotal !== fromUnit };
 }

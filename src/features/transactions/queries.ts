@@ -14,12 +14,12 @@ export interface Operation {
   /** Transferde "çıkış → varış" */
   branch: string;
 }
-/** İşlemler sekmesindeki karışık akış; en yeni üstte. */
+/** İşlemler sekmesindeki karışık akış; en son kaydedilen üstte. */
 export const listRecentOperations = (db: Db, limit: number): Promise<Operation[]> =>
   db.all<Operation>(
     `SELECT * FROM (
-       SELECT * FROM (SELECT 'sale' AS kind, s.id AS ref_id, s.sale_at AS at, s.total_amount AS amount,
-         (SELECT group_concat(product_name, ', ') FROM sale_items i WHERE i.sale_id = s.id) AS detail, NULL AS unit, (SELECT name FROM branches b WHERE b.id = s.branch_id) AS branch FROM sales s ORDER BY s.id DESC LIMIT ?1)
+       SELECT * FROM (SELECT 'sale' AS kind, s.id AS ref_id, s.created_at AS at, s.total_amount AS amount,
+         CASE WHEN s.sale_at < s.created_at THEN strftime('%d.%m.%Y', s.sale_day) || ' satışı · ' ELSE '' END || (SELECT group_concat(product_name, ', ') FROM sale_items i WHERE i.sale_id = s.id) AS detail, NULL AS unit, (SELECT name FROM branches b WHERE b.id = s.branch_id) AS branch FROM sales s ORDER BY s.id DESC LIMIT ?1)
        UNION ALL SELECT * FROM (SELECT 'sale_cancel', s.id, s.cancelled_at, -s.total_amount, s.transaction_number, NULL, (SELECT name FROM branches b WHERE b.id = s.branch_id)
          FROM sales s WHERE s.status = 'cancelled' ORDER BY s.cancelled_at DESC LIMIT ?1)
        UNION ALL SELECT * FROM (SELECT 'return', r.sale_id, r.created_at, -r.total_amount,

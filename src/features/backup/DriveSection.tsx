@@ -12,7 +12,7 @@ import {
   getDriveJob, listDriveBackups, subscribeDriveJob, type DriveBackup, type DriveJob,
 } from './drive';
 import { isDriveCode } from './driveErrors';
-import { ProgressModal, restoreFrom } from './restore';
+import { formatSize, ProgressModal, restoreFrom } from './restore';
 
 const KEEP = [3, 7, 14, 30];
 const PAGE = 10;
@@ -168,8 +168,6 @@ export function DriveStatus({ email, settings, job, busy, onSave, onBackup, onCa
     </Card>
   );
 }
-
-const formatSize = (bytes: number) => bytes < 1_048_576 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1_048_576).toFixed(1).replace('.', ',')} MB`;
 
 export function DriveFiles({ files, busy, onRetry, onRestore, onDelete }: {
   files: { data?: DriveBackup[]; error?: string }; busy: boolean; onRetry: () => void; onRestore: (file: DriveBackup) => void; onDelete: (file: DriveBackup) => void;

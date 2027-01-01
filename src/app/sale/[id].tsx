@@ -6,6 +6,7 @@ import { SALE_TONES, whenLabel } from '@/features/transactions/parts';
 import { METHOD_ICONS } from '@/features/transactions/PaymentStep';
 import { getSaleResult } from '@/features/transactions/queries';
 import { formatMoney, formatPercent, formatQty } from '@/lib/numbers';
+import { formatDateTime, formatDay, toDay } from '@/lib/dates';
 import { PAYMENT_LABELS, SALE_STATUS_LABELS } from '@/services/domain';
 import { cancelSale, getSale, getSaleItems, getSalePayments, listReturns } from '@/services/sales';
 import { getSettings, methodNote } from '@/services/settings';
@@ -35,6 +36,7 @@ export default function SaleDetail() {
     setCancelling(false);
     toast(multi ? `Satış iptal edildi, ürünler ${sale.branch_name} stokuna döndü.` : 'Satış iptal edildi, ürünler stoka döndü.');
   };
+  const late = sale.created_at - sale.sale_at >= 60_000;
   const returnable = sale.status === 'completed' || sale.status === 'partially_returned';
   return (
     <Screen footer={returnable ? (
@@ -50,6 +52,7 @@ export default function SaleDetail() {
           <Badge label={SALE_STATUS_LABELS[sale.status]} tone={SALE_TONES[sale.status]} />
         </View>
         <Txt style={styles.amount}>{formatMoney(sale.total_amount)}</Txt>
+        {late ? <InfoRow label="Sonradan kaydedildi" value={formatDateTime(sale.created_at)} /> : null}
         {sale.note ? <Txt color={colors.textMuted}>{sale.note}</Txt> : null}
       </Card>
       {sale.status === 'cancelled' ? <Notice tone="danger" icon="close-circle-outline" text={`İptal edildi: ${whenLabel(sale.cancelled_at!)}${sale.cancel_reason ? `. Neden: ${sale.cancel_reason}` : ''}`} /> : null}
@@ -92,12 +95,12 @@ export default function SaleDetail() {
             <InfoRow label="Ürün maliyeti" value={formatMoney(result.cost)} />
             <InfoRow label="Brüt kâr" value={formatMoney(result.profit)} strong color={result.profit < 0 ? colors.danger : colors.success} />
             {result.revenue > 0 && settings.profitVat === 'included' ? <InfoRow label="Kâr marjı" value={formatPercent((result.profit / result.revenue) * 100)} /> : null}
-            <Txt variant="small">{methodNote(settings)}</Txt>
+            <Txt variant="small">{methodNote(settings)}{late ? ' Satış sonradan girildiği için maliyet, kaydedildiği andaki maliyettir.' : ''}</Txt>
           </Card>
         </Section>
       )}
       <Sheet visible={cancelling} onClose={() => setCancelling(false)} title="Satışı iptal et">
-        <Txt color={colors.textMuted}>Ürünler {multi ? `${sale.branch_name} stokuna` : 'stoka'} döner, {formatMoney(sale.total_amount)} satış ve tahsilattan düşülür. Kayıt geçmişte iptal olarak kalır.</Txt>
+        <Txt color={colors.textMuted}>Ürünler {multi ? `${sale.branch_name} stokuna` : 'stoka'} döner, {formatMoney(sale.total_amount)} satış ve tahsilattan düşülür. Kayıt geçmişte iptal olarak kalır.{sale.sale_day === toDay() ? '' : ` İptal bugüne yazılır; ${formatDay(sale.sale_day)} rakamları değişmez.`}</Txt>
         <View style={styles.chips}>{REASONS.map((r) => <Chip key={r} label={r} selected={reason === r} onPress={() => setReason(r)} />)}</View>
         <Field label="İptal nedeni" value={reason} onChangeText={setReason} />
         <Button kind="danger" title="Satışı iptal et" loading={busy} onPress={() => void cancel()} />

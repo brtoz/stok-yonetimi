@@ -208,8 +208,8 @@ describe('önceden planlanan bildirimler', () => {
     await enable();
     const id = await addProduct(db, { expiryAlertDays: 0 });
     for (let i = 1; i <= 50; i++) await buy(id, 1000, day(i));
-    expect(await planNotifications(db, noon)).toHaveLength(MAX_DIGESTS + MAX_DAY_ENDS);
-    expect(MAX_DIGESTS + MAX_DAY_ENDS).toBeLessThan(64);
+    expect(await planNotifications(db, noon)).toHaveLength(MAX_DIGESTS + MAX_DAY_ENDS + 1);
+    expect(MAX_DIGESTS + MAX_DAY_ENDS + 1).toBeLessThan(64);
   });
 });
 

@@ -2,11 +2,14 @@ import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import { FlatList, ScrollView, StyleSheet, View } from 'react-native';
 
+import { toDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/numbers';
 import { searchKey } from '@/lib/text';
 import { METHOD_GROUP_LABELS } from '@/services/domain';
+import { earliestSaleDay } from '@/services/sales';
 import { colors, radius, spacing } from '@/theme';
-import { Badge, Button, Chip, Divider, Field, ListRow, Notice, SearchBar, Sheet, toast, Txt, useAction } from '@/ui';
+import { saleLinkParams } from '@/features/transactions/moment';
+import { Badge, Button, Chip, Divider, Field, ListRow, Notice, SearchBar, Sheet, toast, Txt, useAction, useBranches } from '@/ui';
 
 import type { MatchStatus, Unit } from './engine';
 import { formatMinutes } from './parse';
@@ -54,6 +57,14 @@ function Content({ record, detail, onClose }: { record: MatchRecord; detail: Day
   const [mode, setMode] = useState<'main' | 'pick' | 'explain'>('main');
   const [search, setSearch] = useState('');
   const { tx, unit, status, confirmed } = record;
+  const branches = useBranches();
+  const missing = tx && tx.amount > 0 && status === 'missing_in_app' && !confirmed && detail.day <= toDay() ? tx : null;
+  const blocked = !missing || !branches ? null : detail.day < earliestSaleDay() ? '1 yıldan eski satış eklenemez.'
+    : !branches.branches.some((b) => b.id === detail.branchId) ? 'Bu şube kapalı. Satış eklemek için önce şubeyi açın.' : null;
+  const addSale = (row: PosTransaction) => {
+    onClose();
+    router.push({ pathname: '/sale/new', params: saleLinkParams({ ...row, day: detail.day, branchId: detail.branchId }) });
+  };
 
   const link = async (target: Unit) => {
     const done = await run(async (db) => { await linkRecord(db, record.id, target.key); return true; });
@@ -122,10 +133,12 @@ function Content({ record, detail, onClose }: { record: MatchRecord; detail: Day
             {record.candidates.length > 20 ? <Txt variant="small">En yakın 20 kayıt gösteriliyor. Kalan {record.candidates.length - 20} kayıt “Başka kayıt seç” listesinde.</Txt> : null}
           </View>
         ) : null}
+        {blocked ? <Txt variant="small">{blocked}</Txt> : missing ? <Txt variant="small">Satışı girmeyi unuttuysanız ekleyin; bilgiler bu satırdan hazır gelir. {missing.minutes === null && !missing.number ? 'Raporda saat olmadığı için kaydettikten sonra eşleşmeyi burada onaylarsınız.' : 'Kaydedince bu satırla eşleşir.'}</Txt> : null}
         {status === 'missing_in_pos' && !confirmed ? <Txt variant="small">Bu kaydın POS satırı listedeyse o satırı açıp bu satışı seçin.</Txt> : null}
       </ScrollView>
       {confirmed ? <Button kind="secondary" icon="arrow-undo-outline" title="Kararı geri al" loading={busy} onPress={() => void undo()} /> : (
         <>
+          {missing && branches && !blocked ? <Button icon="add" title="Satışı ekle" onPress={() => addSale(missing)} /> : null}
           {tx ? <Button kind="secondary" title={unit || record.candidates.length ? 'Başka kayıt seç' : 'Uygulama kaydı seç'} onPress={() => setMode('pick')} /> : null}
           <Button kind={tx ? 'ghost' : 'secondary'} title={status === 'matched' || status === 'manual_review' ? 'Uygulamada karşılığı yok' : 'Nedenini yaz ve kapat'} onPress={() => setMode('explain')} />
         </>

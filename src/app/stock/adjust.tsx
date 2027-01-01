@@ -12,7 +12,7 @@ import { getStockByBranch } from '@/services/branches';
 import { isFractional } from '@/services/domain';
 import { getProduct } from '@/services/products';
 import { getSettings } from '@/services/settings';
-import { adjustStock, type AdjustType } from '@/services/stock';
+import { adjustStock, stockCost, type AdjustType } from '@/services/stock';
 import { colors, spacing } from '@/theme';
 import {
   BranchField, Button, Card, Chip, Divider, EmptyState, ErrorState, ExpiryField, Field, FieldShell, InfoRow, Loading, MoneyField, Notice, ProductPicker, ProductRow, QtyField, Screen,
@@ -59,7 +59,8 @@ export default function AdjustScreen() {
   const expired = !!preset?.expiry_date && expiryStatus(preset.expiry_date, 0) === 'expired';
   const description = typedDescription ?? (expired && type === 'waste' ? EXPIRED_NOTE : '');
 
-  const qty = parseQty(quantity);
+  // Ürün seçilmeden miktarın nasıl okunacağı belli değildir.
+  const qty = product ? parseQty(quantity, product.unit) : null;
   const unitCost = parseMoney(cost);
   const after = product && qty !== null && qty > 0 ? stock + (incoming ? qty : -qty) : null;
   const short = after !== null && after < 0 && !incoming && settings?.allowNegativeStock === false;
@@ -70,7 +71,7 @@ export default function AdjustScreen() {
     : short ? `Stokta yalnızca ${formatQty(stock, product!.unit)} var.` : null;
   const costError = cost.trim() && (unitCost === null || unitCost < 0) ? 'Geçerli bir tutar girin.' : null;
   const expiryRead = readExpiry(expiry);
-  const currentCost = product ? Math.round(product.avg_cost_x100 / 100) || product.purchase_price : 0;
+  const currentCost = product ? Math.round(stockCost(product) / 100) : 0;
 
   const pickProduct = (id: number) => { setProductId(id); if (id !== productId) { setPresetId(null); setChosenBatch(null); setExpiry(''); setBatchNumber(''); } };
   const pickBranch = (id: number) => { setChosenBranch(id); setChosenBatch(null); };
@@ -133,7 +134,7 @@ export default function AdjustScreen() {
       {incoming ? (
         <>
           {product?.track_expiry ? batchFields : product ? <Expander key={product.id} title="SKT veya parti no ekle" initiallyOpen={!!(expiry || batchNumber)}>{batchFields}</Expander> : null}
-          <MoneyField label="Birim maliyet" value={cost} onChangeText={setCost} error={costError}
+          <MoneyField label="Birim maliyet (KDV dahil)" value={cost} onChangeText={setCost} error={costError}
             hint={product ? `Boş bırakırsanız güncel maliyet (${formatMoney(currentCost)}) kullanılır.` : 'Boş bırakırsanız ürünün güncel maliyeti kullanılır.'} />
         </>
       ) : null}

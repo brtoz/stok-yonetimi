@@ -263,7 +263,7 @@ export function updateProduct(db: Db, id: number, input: ProductInput): Promise<
     const row: Record<string, SqlValue> = columns(input);
     // Stoku olmayan üründe maliyet, elle girilen alış fiyatından başlar.
     if (old.stock_quantity <= 0) row.avg_cost_x100 = input.purchasePrice * 100;
-    else if (old.avg_cost_x100 === 0 && input.purchasePrice > 0) {
+    else if (old.avg_cost_x100 === 0 && old.purchase_price === 0 && input.purchasePrice > 0) {
       // Maliyeti hiç girilmemiş stok, ilk yazılan alış fiyatıyla değerlenir.
       row.avg_cost_x100 = input.purchasePrice * 100;
       await tx.run('UPDATE product_batches SET unit_cost_x100 = ? WHERE product_id = ? AND remaining > 0 AND unit_cost_x100 = 0', [input.purchasePrice * 100, id]);
@@ -308,7 +308,7 @@ export async function getProductStats(db: Db, id: number): Promise<ProductStats>
       (SELECT COALESCE(SUM(quantity),0) FROM sale_facts WHERE product_id=?1) AS sold_quantity,
       (SELECT MAX(p.purchase_day) FROM purchase_items i JOIN purchases p ON p.id=i.purchase_id WHERE i.product_id=?1 AND p.status='completed') AS last_purchase_day,
       (SELECT MAX(s.sale_day) FROM sale_items i JOIN sales s ON s.id=i.sale_id WHERE i.product_id=?1 AND s.status<>'cancelled') AS last_sale_day,
-      (SELECT i.unit_price FROM purchase_items i JOIN purchases p ON p.id=i.purchase_id WHERE i.product_id=?1 AND p.status='completed' ORDER BY p.purchase_day DESC, i.id DESC LIMIT 1) AS last_purchase_price`,
+      (SELECT i.unit_price FROM purchase_items i JOIN purchases p ON p.id=i.purchase_id WHERE i.product_id=?1 AND i.unit_price > 0 AND p.status='completed' ORDER BY p.purchase_day DESC, i.id DESC LIMIT 1) AS last_purchase_price`,
     [id],
   ))!;
 }

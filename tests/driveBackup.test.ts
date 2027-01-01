@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Db } from '@/db/types';
 import { backupToDrive, deleteDriveBackup, getDriveJob, runDriveBackupIfDue } from '@/features/backup/drive';
 import { driveError } from '@/features/backup/driveErrors';
+import { readSummary } from '@/lib/backupCheck';
+import { getBackupState } from '@/services/backupReminder';
 import { getSettings, updateSettings } from '@/services/settings';
 
 import { addProduct, testDb } from './helpers';
@@ -10,7 +12,7 @@ import { addProduct, testDb } from './helpers';
 const HOUR = 3_600_000;
 const phone = vi.hoisted(() => ({
   db: null as unknown, files: new Map<string, string>(), network: { isConnected: true, type: 'WIFI' }, account: 'a@example.com' as string | null,
-  uploads: 0, pruned: [] as number[], error: null as unknown, handles: 0, temp: 0,
+  uploads: 0, pruned: [] as number[], error: null as unknown, handles: 0, temp: 0, during: null as (() => Promise<void>) | null,
 }));
 vi.mock('react-native', () => ({ Platform: { OS: 'android' } }));
 vi.mock('@/db/client', () => ({ openAppDatabase: async () => phone.db }));
@@ -40,7 +42,7 @@ vi.mock('@/lib/backup', () => ({
 vi.mock('@/features/backup/googleAuth', () => ({ currentAccount: async () => phone.account, getToken: async () => 't', refreshToken: async () => 't' }));
 vi.mock('@/features/backup/driveApi', () => ({
   createDrive: () => ({
-    upload: async () => { if (phone.error) throw phone.error; return { id: `yedek-${++phone.uploads}` }; },
+    upload: async () => { if (phone.error) throw phone.error; await phone.during?.(); return { id: `yedek-${++phone.uploads}` }; },
     prune: async (keep: number) => { phone.pruned.push(keep); },
     remove: async () => undefined,
   }),
@@ -50,7 +52,7 @@ let db: Db;
 beforeEach(async () => {
   vi.useFakeTimers({ now: Date.UTC(2026, 5, 1, 9), toFake: ['Date'] });
   db = await testDb();
-  Object.assign(phone, { db, files: new Map(), network: { isConnected: true, type: 'WIFI' }, account: 'a@example.com', uploads: 0, pruned: [], error: null, handles: 0, temp: 0 });
+  Object.assign(phone, { db, files: new Map(), network: { isConnected: true, type: 'WIFI' }, account: 'a@example.com', uploads: 0, pruned: [], error: null, handles: 0, temp: 0, during: null });
   await addProduct(db);
   await updateSettings(db, { driveAuto: true });
 });
@@ -72,6 +74,13 @@ describe('Drive yedekleme akışı', () => {
     await runDriveBackupIfDue();
     expect(phone.uploads).toBe(2);
     expect(clean()).toEqual([0, 0, null]);
+  });
+  it('yükleme sürerken girilen kayıt yedekte sayılmaz', async () => {
+    phone.during = async () => { later(1); await addProduct(db, { name: 'Süt' }); later(1); };
+    await backupToDrive(db);
+    const last = (await getSettings(db)).driveLastAt!;
+    expect((await readSummary(db)).lastRecordAt!).toBeGreaterThan(last);
+    expect((await getBackupState(db, await getSettings(db))).next).not.toBeNull();
   });
   it('mobil veride otomatik yedek beklenir, elle yedek alınır', async () => {
     phone.network.type = 'CELLULAR';
@@ -105,6 +114,7 @@ describe('Drive yedekleme akışı', () => {
     phone.account = null;
     await runDriveBackupIfDue();
     expect((await getSettings(db)).driveLastError).toContain('yeniden bağlayın');
+    expect((await getSettings(db)).driveLastErrorCode).toBe('drive_auth');
   });
   it('son yedek silinirse veri değişmese de yenisi alınır', async () => {
     await runDriveBackupIfDue();

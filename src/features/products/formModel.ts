@@ -55,7 +55,7 @@ export const formFromProduct = (p: Product, barcodes: string[]): ProductForm => 
 });
 
 /** Başlangıç stokunun SKT ve parti numarası sorulur mu? */
-export const asksInitialExpiry = (form: ProductForm): boolean => form.trackExpiry && (parseQty(form.initial) ?? 0) > 0;
+export const asksInitialExpiry = (form: ProductForm): boolean => form.trackExpiry && (parseQty(form.initial, form.unit) ?? 0) > 0;
 
 export function readForm(form: ProductForm): { input: ProductInput; errors: FormErrors } {
   const errors: FormErrors = {};
@@ -67,7 +67,7 @@ export function readForm(form: ProductForm): { input: ProductInput; errors: Form
   };
   const quantity = (key: 'initial' | 'minimum' | 'maximum'): number | null => {
     if (!form[key].trim()) return null;
-    const value = parseQty(form[key]);
+    const value = parseQty(form[key], form.unit);
     if (value === null || value < 0) errors[key] = 'Geçerli bir miktar girin.';
     else if (!isFractional(form.unit) && value % QTY !== 0) errors[key] = `Tam sayı girin (${form.unit}).`;
     return value;
@@ -115,10 +115,11 @@ export interface CostBasis {
  * Sıradaki satışın yazacağı birim maliyet. Stok varken alış fiyatını elle
  * değiştirmek maliyeti değiştirmez; stok yokken `purchasePrice` esas alınır.
  */
-export function costBasis(product: Pick<Product, 'stock_quantity' | 'avg_cost_x100'> | undefined, purchasePrice: number, method: Settings['costMethod'], fifoCostX100?: number | null): CostBasis {
-  if (product && product.stock_quantity > 0) {
+export function costBasis(product: Pick<Product, 'stock_quantity' | 'avg_cost_x100' | 'purchase_price'> | undefined, purchasePrice: number, method: Settings['costMethod'], fifoCostX100?: number | null): CostBasis {
+  // Fiyatı hiç girilmemiş stok, ilk yazılan alış fiyatıyla değerlenir; bedelsiz alınan malın maliyeti ise gerçekten 0'dır.
+  if (product && product.stock_quantity > 0 && (product.avg_cost_x100 > 0 || product.purchase_price > 0)) {
     if (method === 'fifo' && fifoCostX100 != null) return { unitCost: Math.round(fifoCostX100 / 100), label: 'FIFO, sıradaki parti' };
-    if (product.avg_cost_x100 > 0) return { unitCost: Math.round(product.avg_cost_x100 / 100), label: 'ağırlıklı ortalama' };
+    return { unitCost: Math.round(product.avg_cost_x100 / 100), label: 'ağırlıklı ortalama' };
   }
   return { unitCost: purchasePrice, label: 'alış fiyatı' };
 }

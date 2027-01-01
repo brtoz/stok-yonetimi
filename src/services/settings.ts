@@ -6,6 +6,8 @@ export interface Settings {
   costMethod: 'average' | 'fifo';
   /** Kâr KDV dahil tutarlarla mı, KDV ayrıştırılarak mı gösterilir? */
   profitVat: 'included' | 'excluded';
+  /** Alış formunda fiyatlar son olarak nasıl girildi? Kayıtlar her zaman KDV dahildir. */
+  purchaseVat: 'included' | 'excluded';
   allowNegativeStock: boolean;
   defaultVatRate: number;
   /** Satış, alış, sayım ve stok düzeltmelerinin yazıldığı şube */
@@ -21,6 +23,7 @@ export interface Settings {
   notifyDayEnd: boolean;
   notifyPos: boolean;
   notifyPrice: boolean;
+  notifyBackup: boolean;
   /** 'SS:DD' — SKT ve POS bildirimlerinin saati */
   notifyTime: string;
   /** 'SS:DD' — gün sonu hatırlatması */
@@ -30,13 +33,24 @@ export interface Settings {
   driveWifiOnly: boolean;
   /** Drive'da tutulacak yedek sayısı */
   driveKeep: number;
+  /** Son Drive yedeğinin hazırlanmaya başladığı an; yükleme sürerken girilen kayıt bu yedekte yoktur */
   driveLastAt: number | null;
   driveLastError: string | null;
+  driveLastErrorCode: string | null;
+  /** Son dosya yedeğinin hazırlandığı an; paylaşılan uygulamada saklanıp saklanmadığı bilinemez */
+  fileBackupAt: number | null;
+  /** Son yedek bundan eskiyse hatırlatılır; 0: kapalı */
+  backupReminderDays: number;
+  /** Bu telefona son geri yükleme; kayıtlar o anda bir yedekte bulunduğu için hatırlatma buradan sayılır */
+  lastRestoreAt: number | null;
+  /** Yarım kalan işlerin ait olduğu veritabanı; her geri yüklemede değişir, önceki taslaklar geçersiz kalır */
+  draftScope: string;
 }
 export const DEFAULT_SETTINGS: Settings = {
   businessName: '',
   costMethod: 'average',
   profitVat: 'included',
+  purchaseVat: 'included',
   allowNegativeStock: false,
   defaultVatRate: 2000,
   activeBranchId: 1,
@@ -49,6 +63,7 @@ export const DEFAULT_SETTINGS: Settings = {
   notifyDayEnd: true,
   notifyPos: true,
   notifyPrice: false,
+  notifyBackup: true,
   notifyTime: '09:00',
   dayEndTime: '21:00',
   driveAuto: false,
@@ -56,6 +71,11 @@ export const DEFAULT_SETTINGS: Settings = {
   driveKeep: 7,
   driveLastAt: null,
   driveLastError: null,
+  driveLastErrorCode: null,
+  fileBackupAt: null,
+  backupReminderDays: 7,
+  lastRestoreAt: null,
+  draftScope: '',
 };
 
 export async function getSettings(db: Db): Promise<Settings> {

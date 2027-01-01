@@ -282,8 +282,10 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
       const listed = await listProducts(db, { branchId, limit: -1 });
       const quantity = (p: (typeof listed)[number]) => (branchId ? p.branch_stock : p.stock_quantity);
       // Şubede hiç bulunmayan ürün o şubenin listesini doldurmasın.
-      const products = branchId ? listed.filter((p) => quantity(p) !== 0) : listed;
-      const status = (p: (typeof listed)[number]) => STOCK_STATUS_LABELS[quantity(p) <= 0 ? 'out' : stockStatus(p.stock_quantity, p.minimum_stock)];
+      const active = branchId ? listed.filter((p) => quantity(p) !== 0) : listed;
+      // Pasif ürünün eldeki malı değere dahildir; satırlar toplamı versin diye listeye de girer.
+      const products = [...active, ...(await listProducts(db, { branchId, archived: true, stock: 'in', limit: -1 }))];
+      const status = (p: (typeof listed)[number]) => !p.is_active ? 'Pasif' : STOCK_STATUS_LABELS[quantity(p) <= 0 ? 'out' : stockStatus(p.stock_quantity, p.minimum_stock)];
       const series = await getStockSeries(db, elapsed, bucket);
       const movements = await getMovementTotals(db, range);
       const cost = (p: (typeof products)[number]) => costTotal(Math.max(0, quantity(p)), p.avg_cost_x100);
@@ -297,9 +299,11 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
           { label: 'Stok miktarı', type: 'text', value: unitTotals(await getStockByUnit(db, branchId)) },
           { label: branchId ? 'Kritik stokta (işletme geneli)' : 'Kritik stokta', type: 'int', value: report.criticalCount },
           ...(branchId ? [] : [{ label: 'Tükenen', type: 'int' as const, value: report.outCount }]),
+          ...(report.passiveCount ? [{ label: 'Stoku olan pasif ürün', type: 'int' as const, value: report.passiveCount }] : []),
         ],
-        empty: listed.length ? undefined : { title: 'Henüz ürün yok', message: 'Ürün ekledikçe stok raporu burada oluşur.' },
+        empty: listed.length || products.length ? undefined : { title: 'Henüz ürün yok', message: 'Ürün ekledikçe stok raporu burada oluşur.' },
         notes: ['Maliyet değeri güncel ortalama maliyetle, satış değeri geçerli satış fiyatıyla hesaplanır. Satır değerleri kuruşa yuvarlandığı için toplamdan birkaç kuruş sapabilir.',
+          ...(report.passiveCount ? [`Stok değerine ve miktarına ${report.passiveCount} pasif ürün dahildir; ürün, kritik ve tükenen sayıları yalnızca aktif ürünleri sayar.`] : []),
           ...(!multi ? [] : branchId ? ['Minimum stok işletmenin toplamı için tanımlıdır; kritik durumu bütün şubelerin toplam stokuna göre belirlenir.']
             : ['Şubeler arası transferler işletmenin stokunu değiştirmediği için hareketlere katılmaz.'])],
         charts: [{ kind: 'trend', type: 'bar', title: 'Stok değişimi (maliyet değeri)', label: 'Çıkan', secondary: 'Giren', points: series.map((p) => ({ key: p.key, label: p.label, value: p.outgoing, secondary: p.incoming })) }],
@@ -503,7 +507,8 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
           { label: 'Stokun maliyet değeri', type: 'money', value: total((b) => b.costValue), icon: 'cube-outline' },
         ],
         empty: rows.length > 1 ? undefined : { title: 'Karşılaştırılacak şube yok', message: 'İkinci bir şube veya depo eklediğinizde burada yan yana görünür.' },
-        notes: ['Ciro, kâr ve satış seçilen döneme; stok değeri rapor anına aittir. İade, yapıldığı şubeye yazılır.'],
+        notes: ['Ciro, kâr ve satış seçilen döneme; stok değeri rapor anına aittir. İade, yapıldığı şubeye yazılır.',
+          ...(rows.some((b) => b.passiveCount) ? ['Stok değerlerine pasif ürünlerin eldeki stoku da dahildir.'] : [])],
         charts: [
           { kind: 'share', title: 'Net ciro', items: share((b) => b.revenue) },
           { kind: 'share', title: 'Stokun maliyet değeri', items: share((b) => b.costValue) },
@@ -522,7 +527,7 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
           ],
           view: (b) => ({
             key: String(b.id), title: b.name, value: formatMoney(b.revenue), href: `/branch/${b.id}`,
-            subtitle: `Kâr ${formatMoney(b.profit)} · Marj ${formatPercent(b.margin)}\n${formatQty(b.sales * 1000)} satış · Stok ${formatMoney(b.costValue)}`,
+            subtitle: `Kâr ${formatMoney(b.profit)} · Marj ${formatPercent(b.margin)}\n${formatQty(b.sales * 1000)} satış · Stok ${formatMoney(b.costValue)}${b.passiveCount ? ` (${b.passiveCount} pasif ürün dahil)` : ''}`,
           }),
         })],
       });

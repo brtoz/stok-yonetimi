@@ -54,8 +54,8 @@ export async function getStockHistory(db: Db, scope: Scope): Promise<Map<number,
     `SELECT p.id, CASE WHEN ? IS NULL THEN p.stock_quantity ELSE COALESCE(s.quantity, 0) END AS q
        FROM products p LEFT JOIN product_stock s ON s.product_id = p.id AND s.branch_id = ?`, [branch, branch]);
   // Transfer işletme toplamını değiştirmez; bütün şubeler birlikteyken giriş sayılmamalıdır.
-  const moves = await db.all<{ id: number; day: Day; net: number; incoming: number; sold: number }>(
-    `SELECT product_id AS id, day, SUM(quantity) AS net, MAX(quantity) AS incoming, MAX(movement_type = 'sale') AS sold FROM stock_movements
+  const moves = await db.all<{ id: number; day: Day; net: number; incoming: number }>(
+    `SELECT product_id AS id, day, SUM(quantity) AS net, MAX(quantity) AS incoming FROM stock_movements
       WHERE day >= ? AND ${inBranch('branch_id')} AND (? IS NOT NULL OR movement_type NOT IN ('transfer_in','transfer_out'))
       GROUP BY product_id, day ORDER BY day DESC`, [scope.from, branch, branch, branch]);
   const byProduct = new Map<number, typeof moves>();
@@ -63,20 +63,28 @@ export async function getStockHistory(db: Db, scope: Scope): Promise<Map<number,
     const list = byProduct.get(move.id);
     if (list) list.push(move); else byProduct.set(move.id, [move]);
   }
+  // Sonradan girilen satışın hareketi kayıt günündedir; ürün satıldığı gün satıştaydı.
+  const soldDays = new Map<number, Day[]>();
+  for (const s of await db.all<{ id: number; day: Day }>(
+    `SELECT DISTINCT i.product_id AS id, s.sale_day AS day FROM sale_items i JOIN sales s ON s.id = i.sale_id WHERE s.sale_day BETWEEN ? AND ? AND ${inBranch('s.branch_id')}`, scopeParams(scope))) {
+    const list = soldDays.get(s.id);
+    if (list) list.push(s.day); else soldDays.set(s.id, [s.day]);
+  }
   return new Map(current.map(({ id, q }) => {
+    const sold = soldDays.get(id) ?? [];
     let stock = q;
     let stockDays = 0;
     let availableDays = 0;
     let end = scope.to;
     const quiet = (from: Day) => {
       const days = Math.max(0, dayCount({ from, to: end }));
-      if (stock > 0) { stockDays += stock * days; availableDays += days; }
+      if (stock > 0) { stockDays += stock * days; availableDays += days; } else availableDays += sold.filter((d) => d >= from && d <= end).length;
     };
     for (const move of byProduct.get(id) ?? []) {
       if (move.day <= scope.to) {
         quiet(addDays(move.day, 1));
         stockDays += Math.max(0, stock);
-        if (stock > 0 || stock - move.net > 0 || move.incoming > 0 || move.sold) availableDays++;
+        if (stock > 0 || stock - move.net > 0 || move.incoming > 0 || sold.includes(move.day)) availableDays++;
         end = addDays(move.day, -1);
       }
       stock -= move.net;
@@ -97,7 +105,7 @@ export async function listDatedBatches(db: Db, branchId?: number): Promise<Coste
 export async function withAccountingCost(db: Db, batches: ExpiringBatch[]): Promise<CostedBatch[]> {
   const fifo = (await getSettings(db)).costMethod === 'fifo';
   const averages = fifo ? null : new Map((await db.all<{ id: number; c: number }>('SELECT id, avg_cost_x100 AS c FROM products')).map((p) => [p.id, p.c]));
-  return batches.map((b) => ({ ...b, cost: costTotal(b.remaining, averages?.get(b.product_id) || b.unit_cost_x100) }));
+  return batches.map((b) => ({ ...b, cost: costTotal(b.remaining, averages?.get(b.product_id) ?? b.unit_cost_x100) }));
 }
 /** SKT takibi açık ürünlerin tarihi girilmemiş partileri */
 export const countUndatedBatches = async (db: Db, branchId?: number): Promise<number> =>
@@ -179,6 +187,7 @@ export interface SlowRow { id: number; name: string; barcode: string | null; uni
 /**
  * Son `days` gün boyunca (bugün dahil) stokta olduğu hâlde hiç satılmayan ürünler, bağlı maliyete göre.
  * Bu sürenin tamamında stokta olmayanlar için yargıya varılmaz; sayıları `undecided` ile döner.
+ * Pasif ürün önerilmez ama `stockCost` içindedir; toplam, stok raporundaki değerle aynıdır.
  */
 export async function getSlowStock(db: Db, options: { days: number; branchId?: number; today?: Day }): Promise<{ rows: SlowRow[]; undecided: number; stockCost: number }> {
   const { days } = options;
@@ -186,12 +195,11 @@ export async function getSlowStock(db: Db, options: { days: number; branchId?: n
   const today = options.today ?? toDay();
   const from = addDays(today, 1 - days);
   const history = await getStockHistory(db, { from, to: today, branchId: options.branchId });
-  const all = await db.all<{ id: number; name: string; barcode: string | null; unit: string; stock: number; avg: number; last_sale: Day | null }>(
-    `SELECT * FROM (SELECT p.id, p.name, b.barcode, p.unit, p.search_name, p.avg_cost_x100 AS avg, CASE WHEN ? IS NULL THEN p.stock_quantity ELSE COALESCE(st.quantity, 0) END AS stock,
+  const all = await db.all<{ id: number; name: string; barcode: string | null; unit: string; stock: number; avg: number; active: number; last_sale: Day | null }>(
+    `SELECT * FROM (SELECT p.id, p.name, b.barcode, p.unit, p.search_name, p.is_active AS active, p.avg_cost_x100 AS avg, CASE WHEN ? IS NULL THEN p.stock_quantity ELSE COALESCE(st.quantity, 0) END AS stock,
         (SELECT MAX(s.sale_day) FROM sale_items i JOIN sales s ON s.id = i.sale_id WHERE i.product_id = p.id AND s.status <> 'cancelled' AND ${inBranch('s.branch_id')}) AS last_sale
-       FROM products p LEFT JOIN product_barcodes b ON b.product_id = p.id AND b.is_primary = 1 LEFT JOIN product_stock st ON st.product_id = p.id AND st.branch_id = ?
-      WHERE p.is_active = 1) WHERE stock > 0 ORDER BY search_name`, [branch, branch, branch, branch]);
-  const idle = all.filter((p) => !p.last_sale || p.last_sale < from);
+       FROM products p LEFT JOIN product_barcodes b ON b.product_id = p.id AND b.is_primary = 1 LEFT JOIN product_stock st ON st.product_id = p.id AND st.branch_id = ?) WHERE stock > 0 ORDER BY search_name`, [branch, branch, branch, branch]);
+  const idle = all.filter((p) => p.active && (!p.last_sale || p.last_sale < from));
   const known = idle.filter((p) => history.get(p.id)!.availableDays >= days);
   return {
     undecided: idle.length - known.length,

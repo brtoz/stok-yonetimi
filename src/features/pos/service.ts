@@ -279,6 +279,14 @@ export async function syncDay(db: Db, day: Day, branchId: number): Promise<boole
   return true;
 }
 
+/** Geçmiş bir güne satış eklenince o günün bekleyen kayıtlarını yeniden eşleştirir; sonuç, gün açılmasını beklemez. */
+export async function syncBackdated(db: Db): Promise<void> {
+  const days = await db.all<{ day: Day; branch_id: number }>(
+    `SELECT DISTINCT r.day, r.branch_id FROM reconciliation_records r JOIN sales s ON s.sale_day = r.day AND s.branch_id = r.branch_id
+      WHERE r.is_confirmed = 0 AND r.match_status <> 'matched' AND s.sale_at < s.created_at AND s.created_at >= r.created_at`);
+  for (const { day, branch_id } of days) await syncDay(db, day, branch_id);
+}
+
 /* ---------- Okuma ---------- */
 
 export interface MatchRecord {

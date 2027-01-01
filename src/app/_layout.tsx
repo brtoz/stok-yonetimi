@@ -7,27 +7,29 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { openAppDatabase } from '@/db/client';
+import { RecoveryScreen } from '@/features/backup/RecoveryScreen';
 import { NotificationService } from '@/features/notifications/NotificationService';
 import { DraftRecovery } from '@/features/products/DraftRecovery';
 import { colors } from '@/theme';
-import { ErrorState, FeedbackHost } from '@/ui';
+import { FeedbackHost } from '@/ui';
 
 void SplashScreen.preventAutoHideAsync();
 
 export default function RootLayout() {
-  const [status, setStatus] = useState<'loading' | 'ready' | string>('loading');
-  const open = useCallback(() => {
-    openAppDatabase()
-      .then(async (db) => {
-        if (__DEV__ && Platform.OS === 'web' && window.location.search.includes('demo')) {
-          await (await import('@/dev/demo')).seedDemo(db);
-        }
-      })
-      .then(() => setStatus('ready'))
-      .catch((error: unknown) => setStatus(`Veritabanı açılamadı. ${error instanceof Error ? error.message : ''}`))
-      .finally(() => void SplashScreen.hideAsync());
-  }, []);
-  useEffect(open, [open]);
+  const [status, setStatus] = useState<'loading' | 'ready' | { error: unknown }>('loading');
+  const open = useCallback(() => openAppDatabase()
+    .then(async (db) => {
+      if (__DEV__ && Platform.OS === 'web' && window.location.search.includes('demo')) {
+        await (await import('@/dev/demo')).seedDemo(db);
+      }
+    })
+    .then(() => setStatus('ready'), (error: unknown) => {
+      console.error(error);
+      setStatus({ error });
+      throw error;
+    })
+    .finally(() => void SplashScreen.hideAsync()), []);
+  useEffect(() => void open().catch(() => undefined), [open]);
 
   if (status === 'loading') return null;
   return (
@@ -42,7 +44,7 @@ export default function RootLayout() {
             <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
             <Stack.Screen name="scan" options={{ headerShown: false, presentation: 'fullScreenModal' }} />
           </Stack>
-        ) : <ErrorState message={status} onRetry={() => { setStatus('loading'); open(); }} />}
+        ) : <RecoveryScreen error={status.error} onRetry={open} />}
         <FeedbackHost />
         {status === 'ready' ? <><DraftRecovery /><NotificationService /></> : null}
       </SafeAreaProvider>

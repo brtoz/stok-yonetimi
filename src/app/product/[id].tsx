@@ -56,6 +56,8 @@ function Detail({ product: p, barcodes, stats, history, movements, settings, fif
   const [allPrices, setAllPrices] = useState(false);
   const basis = costBasis(p, p.purchase_price, settings.costMethod, fifoCost);
   const { profit, margin } = priceProfit({ sale: p.sale_price, discount: p.discount_price, vatRate: p.vat_rate }, basis.unitCost, settings.profitVat);
+  // Bedelsiz alınan malın maliyeti 0 olabilir; bu, fiyatın girilmemiş olmasından farklıdır.
+  const costKnown = basis.unitCost > 0 || p.purchase_price > 0;
   const qty = (value: number) => formatQty(value, p.unit);
   const day = (value: string | null) => (value ? formatDay(value) : '—');
   const productId = String(p.id);
@@ -68,7 +70,7 @@ function Detail({ product: p, barcodes, stats, history, movements, settings, fif
   const setActive = async (active: boolean) => {
     if (!active && !(await confirm({
       title: 'Ürün pasife alınsın mı?',
-      message: `${p.stock_quantity > 0 ? `Stokta ${qty(p.stock_quantity)} var. ` : ''}Ürün listelerde ve satışta görünmez; geçmiş kayıtları korunur. İstediğinizde yeniden etkinleştirebilirsiniz.`,
+      message: `${p.stock_quantity > 0 ? `Stokta ${qty(p.stock_quantity)} var; pasif olsa da stok değerine dahil kalır. Mal artık yoksa önce stok çıkışı yapın. ` : ''}Ürün listelerde ve satışta görünmez; geçmiş kayıtları korunur. İstediğinizde yeniden etkinleştirebilirsiniz.`,
       confirmLabel: 'Pasife al', destructive: true,
     }))) return;
     if (await run(async (db) => { await setProductActive(db, p.id, active); return true; })) toast(active ? 'Ürün yeniden etkin.' : 'Ürün pasife alındı.');
@@ -78,7 +80,7 @@ function Detail({ product: p, barcodes, stats, history, movements, settings, fif
     <Screen>
       {p.is_active ? null : (
         <Card>
-          <Notice tone="warning" icon="archive-outline" text="Bu ürün pasif. Satış ve alış ekranlarında görünmez." />
+          <Notice tone="warning" icon="archive-outline" text={`Bu ürün pasif. Satış ve alış ekranlarında görünmez.${p.stock_quantity > 0 ? ` Eldeki ${qty(p.stock_quantity)} stok değerine dahildir.` : ''}`} />
           <Button title="Yeniden etkinleştir" icon="refresh" loading={busy} onPress={() => void setActive(true)} />
         </Card>
       )}
@@ -128,8 +130,8 @@ function Detail({ product: p, barcodes, stats, history, movements, settings, fif
           <InfoRow label="Son alış fiyatı" value={stats.last_purchase_price === null ? '—' : formatMoney(stats.last_purchase_price)} />
           <InfoRow label="KDV oranı" value={vatLabel(p.vat_rate)} />
           <Divider />
-          <InfoRow label={`Birim maliyet (${basis.label})`} value={basis.unitCost ? formatMoney(basis.unitCost) : 'Girilmemiş'} />
-          {basis.unitCost ? (
+          <InfoRow label={`Birim maliyet (${basis.label})`} value={costKnown ? formatMoney(basis.unitCost) : 'Girilmemiş'} />
+          {costKnown ? (
             <>
               <InfoRow label={profit < 0 ? 'Birim zarar' : 'Birim kâr'} value={formatMoney(Math.abs(profit))} color={profit < 0 ? colors.danger : colors.success} />
               {margin !== null ? <InfoRow label="Kâr marjı" value={`${margin < 0 ? '-' : ''}${formatPercent(Math.abs(margin))}`} /> : null}

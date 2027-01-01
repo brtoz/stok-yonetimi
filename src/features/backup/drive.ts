@@ -53,6 +53,7 @@ async function backup(db: Db, fingerprint?: string): Promise<void> {
   let file: File | null = null;
   try {
     // Özet dosyadan önce alınır: arada yapılan kayıt özeti eskitir ve bir sonraki seferde yeniden yedeklenir.
+    const startedAt = Date.now();
     const digest = fingerprint ?? await fingerprintOf(db);
     file = await createBackupFile('drive-yedek');
     const size = file.size;
@@ -69,14 +70,14 @@ async function backup(db: Db, fingerprint?: string): Promise<void> {
       handle.close();
     }
     await saveState({ lastId: uploaded.id, fingerprint: digest, failures: 0, nextTryAt: 0 });
-    await updateSettings(db, { driveLastAt: Date.now(), driveLastError: null });
+    await updateSettings(db, { driveLastAt: startedAt, driveLastError: null, driveLastErrorCode: null });
     // Yeni yedek güvende; eskiler silinemezse bir sonraki yedeklemede yeniden denenir.
     await drive.prune((await getSettings(db)).driveKeep).catch(() => undefined);
   } catch (error) {
     if (!isDriveCode(error, 'drive_cancelled')) {
       const failures = (await readState()).failures + 1;
       await saveState({ failures, nextTryAt: nextTry(failures, Date.now()) });
-      await updateSettings(db, { driveLastError: errorMessage(error) });
+      await updateSettings(db, { driveLastError: errorMessage(error), driveLastErrorCode: error instanceof AppError ? error.code : null });
     }
     throw error;
   } finally {
@@ -113,7 +114,7 @@ export async function runDriveBackupIfDue(): Promise<void> {
     } catch (error) {
       const failures = (await readState()).failures + 1;
       await saveState({ failures, nextTryAt: nextTry(failures, Date.now()) });
-      await updateSettings(db, { driveLastError: errorMessage(error) });
+      await updateSettings(db, { driveLastError: errorMessage(error), driveLastErrorCode: error instanceof AppError ? error.code : null });
       return;
     }
     await backup(db, fingerprint);
@@ -140,7 +141,7 @@ export async function disconnectDrive(db: Db): Promise<void> {
 }
 async function forget(db: Db) {
   await saveState({ lastId: null, fingerprint: null, failures: 0, nextTryAt: 0 });
-  await updateSettings(db, { driveLastAt: null, driveLastError: null });
+  await updateSettings(db, { driveLastAt: null, driveLastError: null, driveLastErrorCode: null });
 }
 
 export const listDriveBackups = async (): Promise<DriveBackup[]> => (await connect()).list();

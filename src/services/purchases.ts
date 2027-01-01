@@ -101,10 +101,12 @@ export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
       await tx.run('INSERT INTO purchase_items (purchase_id, product_id, product_name, quantity, unit_price, total_price, batch_number, expiry_date) VALUES (?,?,?,?,?,?,?,?)', [
         id, item.productId, product.name, item.quantity, item.unitPrice, itemTotal(item), blankToNull(item.batchNumber), item.expiryDate || null,
       ]);
+      // Bedelsiz mal (mal fazlası) ortalama maliyeti düşürür ama alış fiyatı değildir.
+      if (item.unitPrice === 0) continue;
       // Geç girilen eski tarihli fatura, daha yeni bir alışın fiyatını ezmez.
       const newer = await tx.get(
         `SELECT 1 AS x FROM purchase_items i JOIN purchases p ON p.id = i.purchase_id
-          WHERE i.product_id = ? AND p.status = 'completed' AND p.purchase_day > ? LIMIT 1`, [item.productId, day]);
+          WHERE i.product_id = ? AND i.unit_price > 0 AND p.status = 'completed' AND p.purchase_day > ? LIMIT 1`, [item.productId, day]);
       if (newer) continue;
       await recordPrice(tx, item.productId, 'purchase', product.purchase_price, item.unitPrice, `Alış #${id}`);
       await tx.run('UPDATE products SET purchase_price = ?, updated_at = ? WHERE id = ?', [item.unitPrice, Date.now(), item.productId]);
@@ -147,11 +149,11 @@ export function cancelPurchase(db: Db, id: number): Promise<void> {
     }
     const now = Date.now();
     await tx.run("UPDATE purchases SET status = 'cancelled', cancelled_at = ?, cancelled_day = ? WHERE id = ?", [now, toDay(now), id]);
-    // Alış fiyatı, geçerli kalan son alışa ya da ondan sonra elle girilen fiyata döner.
+    // Alış fiyatı, geçerli kalan son ücretli alışa ya da ondan sonra elle girilen fiyata döner.
     for (const productId of new Set(items.map((i) => i.product_id))) {
       const last = await tx.get<{ price: number; at: number }>(
         `SELECT i.unit_price AS price, p.created_at AS at FROM purchase_items i JOIN purchases p ON p.id = i.purchase_id
-          WHERE i.product_id = ? AND p.status = 'completed' ORDER BY p.purchase_day DESC, i.id DESC LIMIT 1`, [productId]);
+          WHERE i.product_id = ? AND i.unit_price > 0 AND p.status = 'completed' ORDER BY p.purchase_day DESC, i.id DESC LIMIT 1`, [productId]);
       const manual = await tx.get<{ price: number; at: number }>(
         `SELECT new_price AS price, created_at AS at FROM price_history
           WHERE product_id = ? AND kind = 'purchase' AND source IN (?, ?) ORDER BY id DESC LIMIT 1`, [productId, ...MANUAL_PRICE_SOURCES]);

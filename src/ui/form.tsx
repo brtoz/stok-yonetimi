@@ -3,6 +3,7 @@ import { FlatList, KeyboardAvoidingView, Modal, Pressable, StyleSheet, Switch, T
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { addDays, endOfMonth, formatDay, fromDay, monthName, startOfMonth, startOfWeek, toDay, type Day } from '@/lib/dates';
+import { qtyReading } from '@/lib/numbers';
 import { searchKey } from '@/lib/text';
 import { colors, radius, spacing, TOUCH } from '@/theme';
 
@@ -45,8 +46,10 @@ export function Field({ label, error, hint, required, suffix, right, style, mult
 }
 /** Metni üst bileşen tutar; değeri `parseMoney` ile okuyun. */
 export const MoneyField = (props: FieldProps) => <Field keyboardType="decimal-pad" placeholder="0,00" suffix="₺" selectTextOnFocus {...props} />;
-/** Metni üst bileşen tutar; değeri `parseQty` ile okuyun. */
-export const QtyField = ({ unit, ...props }: FieldProps & { unit?: string }) => <Field keyboardType="decimal-pad" placeholder="0" suffix={unit} selectTextOnFocus {...props} />;
+/** Metni üst bileşen tutar; değeri `parseQty` ile okuyun. "1.250" gibi iki türlü okunabilen yazımın nasıl kaydedileceği altta görünür. */
+export const QtyField = ({ unit, hint, ...props }: FieldProps & { unit?: string }) => (
+  <Field keyboardType="decimal-pad" placeholder="0" suffix={unit} selectTextOnFocus hint={(unit && qtyReading(props.value, unit)) || hint} {...props} />
+);
 
 export function SearchBar({ value, onChangeText, placeholder = 'Ara', onScan, autoFocus, onSubmit }: {
   value: string; onChangeText: (text: string) => void; placeholder?: string; onScan?: () => void; autoFocus?: boolean; /** Yazılan son metin; art arda okutan barkod okuyucular için alan odakta kalır. */

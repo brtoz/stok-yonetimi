@@ -141,7 +141,7 @@ describe('sayı okuma', () => {
     expect(parseMoney('1.234.567,89')).toBe(123_456_789);
     expect(parseMoney('1,234,567.89')).toBe(123_456_789);
     expect(parseMoney('1234.567,89')).toBe(123_456_789);
-    expect(parseQty('1.250,5')).toBe(1_250_500);
+    expect(parseQty('1.250,5', 'kg')).toBe(1_250_500);
   });
 });
 

@@ -180,31 +180,35 @@ export async function getCategorySales(db: Db, range: Scope): Promise<CategorySa
 }
 
 export interface StockReport {
+  /** Sayılar aktif ürünler içindir; değerlere pasif ürünlerin eldeki stoku da dahildir. */
   productCount: number;
   outCount: number;
   criticalCount: number;
   /** Mevcut stokun maliyet değeri (ortalama maliyet, kuruş) */
   costValue: number;
   saleValue: number;
+  /** Değere dahil edilen, stoğu olan pasif ürün sayısı */
+  passiveCount: number;
 }
 /** Şube verilirse miktar ve değer o şubenin stokuna göredir; kritik seviye her zaman işletme toplamına bakar. */
 export async function getStockReport(db: Db, branchId?: number): Promise<StockReport> {
   return (await db.get<StockReport>(
-    `SELECT COUNT(*) AS productCount,
-            COALESCE(SUM(q <= 0),0) AS outCount,
-            COALESCE(SUM(stock_quantity > 0 AND minimum_stock > 0 AND stock_quantity <= minimum_stock),0) AS criticalCount,
+    `SELECT COALESCE(SUM(is_active),0) AS productCount,
+            COALESCE(SUM(is_active AND q <= 0),0) AS outCount,
+            COALESCE(SUM(is_active AND stock_quantity > 0 AND minimum_stock > 0 AND stock_quantity <= minimum_stock),0) AS criticalCount,
             CAST(ROUND(COALESCE(SUM(MAX(q,0) * 1.0 * avg_cost_x100 / 100000),0)) AS INTEGER) AS costValue,
-            CAST(ROUND(COALESCE(SUM(MAX(q,0) * 1.0 * COALESCE(discount_price, sale_price) / 1000),0)) AS INTEGER) AS saleValue
+            CAST(ROUND(COALESCE(SUM(MAX(q,0) * 1.0 * COALESCE(discount_price, sale_price) / 1000),0)) AS INTEGER) AS saleValue,
+            COALESCE(SUM(is_active = 0 AND q > 0),0) AS passiveCount
        FROM (SELECT p.*, CASE WHEN ? IS NULL THEN p.stock_quantity ELSE COALESCE(s.quantity, 0) END AS q
-               FROM products p LEFT JOIN product_stock s ON s.product_id = p.id AND s.branch_id = ? WHERE p.is_active = 1)`,
+               FROM products p LEFT JOIN product_stock s ON s.product_id = p.id AND s.branch_id = ?)`,
     [branchId ?? null, branchId ?? null]))!;
 }
 
-/** Birime göre eldeki miktar. İşletme genelinde ürün toplamına bakılır; bir şubenin eksiği diğerinin fazlasından düşülür. */
+/** Birime göre eldeki miktar, pasif ürünler dahil. İşletme genelinde ürün toplamına bakılır; bir şubenin eksiği diğerinin fazlasından düşülür. */
 export const getStockByUnit = (db: Db, branchId?: number) =>
   db.all<{ unit: string; quantity: number }>(
     `SELECT p.unit, SUM(MAX(CASE WHEN ? IS NULL THEN p.stock_quantity ELSE COALESCE(s.quantity, 0) END, 0)) AS quantity
-       FROM products p LEFT JOIN product_stock s ON s.product_id = p.id AND s.branch_id = ? WHERE p.is_active = 1 GROUP BY p.unit`,
+       FROM products p LEFT JOIN product_stock s ON s.product_id = p.id AND s.branch_id = ? GROUP BY p.unit`,
     [branchId ?? null, branchId ?? null]);
 
 export interface StockSeriesPoint { key: Day; label: string; incoming: number; outgoing: number }
@@ -229,6 +233,8 @@ export interface Dashboard {
   stockQuantity: number;
   outCount: number;
   criticalCount: number;
+  /** Stok miktarına dahil pasif ürün sayısı */
+  passiveCount: number;
   today: SalesSummary;
   /** Çözülmemiş mutabakat kaydı sayısı */
   unresolvedPos: number;
@@ -243,6 +249,7 @@ export async function getDashboard(db: Db, branchId?: number): Promise<Dashboard
     productCount: stock.productCount,
     outCount: stock.outCount,
     criticalCount: stock.criticalCount,
+    passiveCount: stock.passiveCount,
     stockQuantity: total.reduce((t, r) => t + r.quantity, 0),
     today: await getSalesSummary(db, { from: today, to: today, branchId }),
     unresolvedPos: pos!.n,

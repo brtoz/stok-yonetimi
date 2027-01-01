@@ -16,15 +16,17 @@ export interface Branch {
   address: string | null;
   is_active: number;
   created_at: number;
-  /** Stokta bulunan ürün çeşidi */
+  /** Stokta bulunan aktif ürün çeşidi */
   product_count: number;
+  /** Stok değerine dahil pasif ürün çeşidi */
+  passive_count: number;
   cost_value: number;
 }
 
 /** Aktif şubeler; `all` ile pasifler de gelir. Tek şube varsa ekranlar şube seçimini göstermez. */
 export const listBranches = (db: Db, all = false): Promise<Branch[]> =>
   db.all<Branch>(
-    `SELECT b.*, COALESCE(SUM(s.quantity > 0), 0) AS product_count,
+    `SELECT b.*, COALESCE(SUM(s.quantity > 0 AND p.is_active), 0) AS product_count, COALESCE(SUM(s.quantity > 0 AND NOT p.is_active), 0) AS passive_count,
             CAST(ROUND(COALESCE(SUM(MAX(s.quantity, 0) * 1.0 * p.avg_cost_x100 / 100000), 0)) AS INTEGER) AS cost_value
        FROM branches b LEFT JOIN product_stock s ON s.branch_id = b.id LEFT JOIN products p ON p.id = s.product_id
       ${all ? '' : 'WHERE b.is_active = 1'} GROUP BY b.id ORDER BY b.is_active DESC, b.id`);

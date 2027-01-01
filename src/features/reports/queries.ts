@@ -28,7 +28,7 @@ export const getTransferable = async (db: Db, branchId: number): Promise<string[
     `SELECT p.name FROM product_stock s JOIN products p ON p.id = s.product_id WHERE s.branch_id = ? AND s.quantity <= 0 AND p.is_active = 1
         AND EXISTS (SELECT 1 FROM product_stock o WHERE o.product_id = p.id AND o.branch_id <> s.branch_id AND o.quantity > 0) ORDER BY p.search_name`, [branchId])).map((p) => p.name);
 
-export interface BranchRow { id: number; name: string; revenue: number; profit: number; margin: number | null; sales: number; costValue: number; saleValue: number }
+export interface BranchRow { id: number; name: string; revenue: number; profit: number; margin: number | null; sales: number; costValue: number; saleValue: number; passiveCount: number }
 /** Aktif şubeler; pasif şube yalnızca dönemde satışı varsa görünür. */
 export async function getBranchComparison(db: Db, range: DayRange): Promise<BranchRow[]> {
   const rows: BranchRow[] = [];
@@ -38,7 +38,7 @@ export async function getBranchComparison(db: Db, range: DayRange): Promise<Bran
     const stock = await getStockReport(db, b.id);
     rows.push({
       id: b.id, name: b.is_active ? b.name : `${b.name} (pasif)`, revenue: summary.netSales, profit: summary.grossProfit, margin: summary.margin, sales: summary.saleCount,
-      costValue: stock.costValue, saleValue: stock.saleValue,
+      costValue: stock.costValue, saleValue: stock.saleValue, passiveCount: stock.passiveCount,
     });
   }
   return rows.sort((a, b) => b.revenue - a.revenue);

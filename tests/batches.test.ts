@@ -21,7 +21,7 @@ const { confirmMissingExpiry, daysLabel, expiryBadge } = await import('@/feature
 let db: Db;
 beforeEach(async () => { db = await testDb(); });
 const day = (n: number) => addDays(toDay(), n);
-const milk = { id: 1, name: 'Süt', unit: 'adet' as const, purchase_price: 1000, track_expiry: 1 };
+const milk = { id: 1, name: 'Süt', unit: 'adet' as const, purchase_price: 1000, track_expiry: 1, vat_rate: 100 };
 const left = async (id: number) => (await listBatches(db, id)).map((b) => [b.expiry_date, b.batch_number, b.remaining]);
 
 describe('alış satırları', () => {

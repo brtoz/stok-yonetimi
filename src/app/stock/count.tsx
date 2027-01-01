@@ -1,8 +1,12 @@
-import { router, Stack, usePreventRemove } from 'expo-router';
+import { router, Stack, useLocalSearchParams, usePreventRemove } from 'expo-router';
 import { useState } from 'react';
 import { FlatList, StyleSheet, View } from 'react-native';
 
 import { ActiveBranchBar } from '@/features/branches/ActiveBranchBar';
+import { DraftOffers, ResumeNotes } from '@/features/drafts/DraftOffers';
+import { resumeCount } from '@/features/drafts/resume';
+import { COUNT_DRAFT } from '@/features/drafts/types';
+import { confirmLeave, useDraft, useResume } from '@/features/drafts/useDraft';
 import { CountDifference } from '@/features/stock/CountDifference';
 import { addPicked, addScanned, difference, lineError, moveLines, refreshLines, toCountLines, type DraftLine } from '@/features/stock/countModel';
 import { getStockLevels } from '@/features/stock/queries';
@@ -10,6 +14,7 @@ import { AppError, errorMessage } from '@/lib/errors';
 import { formatQty, parseQty } from '@/lib/numbers';
 import { getDb } from '@/db/client';
 import { isFractional } from '@/services/domain';
+import { saveOnce } from '@/services/drafts';
 import { findByBarcode, type Product } from '@/services/products';
 import { saveStockCount } from '@/services/stock';
 import { getSettings } from '@/services/settings';
@@ -19,34 +24,39 @@ import {
 } from '@/ui';
 
 export default function CountScreen() {
+  const params = useLocalSearchParams<{ draft?: string }>();
+  const { start, resume } = useResume(params.draft, resumeCount);
   const { data, error, refresh } = useQuery(getSettings);
-  if (!data) return <Screen><Stack.Screen options={{ title: 'Stok sayımı' }} />{error ? <ErrorState message={error} onRetry={() => void refresh()} /> : <Loading />}</Screen>;
-  return <CountForm initialBranchId={data.activeBranchId} />;
+  if (!data || !start) return <Screen><Stack.Screen options={{ title: 'Stok sayımı' }} />{error ? <ErrorState message={error} onRetry={() => void refresh()} /> : <Loading />}</Screen>;
+  const scope = data.draftScope;
+  const resumed = start.resumed?.scope === scope ? start.resumed : undefined;
+  return <CountForm key={`${scope}-${start.round}`} initialBranchId={data.activeBranchId} scope={scope} resumed={resumed} onResume={resume} />;
 }
 
-function CountForm({ initialBranchId }: { initialBranchId: number }) {
-  const [branchId, setBranchId] = useState(initialBranchId);
+type ResumedCount = NonNullable<Awaited<ReturnType<typeof resumeCount>>>;
+function CountForm({ initialBranchId, scope, resumed, onResume }: { initialBranchId: number; scope: string; resumed?: ResumedCount; onResume: (id: string) => void }) {
+  const draft = resumed?.content;
+  const [branchId, setBranchId] = useState(draft?.branchId ?? initialBranchId);
   const branches = useBranches();
   const branchName = branches?.multi ? branches.branches.find((b) => b.id === branchId)?.name : undefined;
-  const [lines, setLines] = useState<DraftLine[]>([]);
-  const [note, setNote] = useState('');
+  const [lines, setLines] = useState<DraftLine[]>(draft?.lines ?? []);
+  const [note, setNote] = useState(draft?.note ?? '');
   const [step, setStep] = useState<'edit' | 'review'>('edit');
   const [checked, setChecked] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [picking, setPicking] = useState(false);
   const [scan, setScan] = useState<{ productId?: number; message?: string }>({});
   const [saved, setSaved] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [focusId, setFocusId] = useState<number | null>(null);
   const { busy, run } = useAction();
+  const session = useDraft(COUNT_DRAFT, scope, resumed?.id, lines.length > 0
+    ? { branchId, note, lines: lines.map((l) => ({ productId: l.product.id, name: l.product.name, unit: l.product.unit, system: l.system, counted: l.counted, notice: l.notice })) } : null);
 
-  const allowLeave = usePreventRemove(lines.length > 0 && !saved, async ({ repeat }) => {
+  const allowLeave = usePreventRemove(lines.length > 0 && !saved && !leaving, async ({ repeat }) => {
     if (step === 'review') return setStep('edit');
-    const leave = await confirm({
-      title: 'Sayımdan çıkılsın mı?', message: `Saydığınız ${lines.length} ürün kaydedilmedi. Çıkarsanız bu sayım silinir.`,
-      confirmLabel: 'Sayımı sil', cancelLabel: 'Devam et', destructive: true,
-    });
-    if (!leave) return;
-    setLines([]);
+    if (!(await confirmLeave(session, { title: 'Sayımdan çıkılsın mı?', message: `Saydığınız ${lines.length} ürün henüz stoka işlenmedi.`, stay: 'Saymaya devam et' }))) return;
+    setLeaving(true);
     repeat();
   });
 
@@ -97,13 +107,14 @@ function CountForm({ initialBranchId }: { initialBranchId: number }) {
   const save = async () => {
     const id = await run(async (db) => {
       try {
-        return await saveStockCount(db, { branchId, lines: toCountLines(lines), note });
+        return await saveOnce(db, session.id, (tx) => saveStockCount(tx, { branchId, lines: toCountLines(lines), note }));
       } catch (error) {
         if (error instanceof AppError && error.code === 'stale_count') await syncStock();
         throw error;
       }
     });
     if (id === undefined) return;
+    session.finish();
     toast('Sayım kaydedildi, stoklar güncellendi.');
     setSaved(true);
     allowLeave();
@@ -133,7 +144,7 @@ function CountForm({ initialBranchId }: { initialBranchId: number }) {
           renderItem={({ item }) => (
             <Card>
               <Txt variant="strong">{item.product.name}</Txt>
-              <CountDifference system={item.system} counted={parseQty(item.counted)} unit={item.product.unit} />
+              <CountDifference system={item.system} counted={parseQty(item.counted, item.product.unit)} unit={item.product.unit} />
             </Card>
           )} />
       </Screen>
@@ -147,6 +158,8 @@ function CountForm({ initialBranchId }: { initialBranchId: number }) {
         ListHeaderComponent={
           <View style={styles.header}>
             <ActiveBranchBar label="Sayılan şube" value={branchId} beforeChange={confirmBranch} onChange={changeBranch} />
+            {resumed ? <ResumeNotes notes={resumed.notes} /> : null}
+            {lines.length === 0 ? <DraftOffers kind="count" onResume={onResume} /> : null}
             <View style={styles.row}>
             <Button title="Barkod tara" icon="barcode-outline" onPress={() => { setScan({}); setScanning(true); }} style={{ flex: 1 }} />
             <Button kind="secondary" title="Ürün seç" icon="search" onPress={() => setPicking(true)} style={{ flex: 1 }} />
