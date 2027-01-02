@@ -1,11 +1,13 @@
 import { router, type Href } from 'expo-router';
+import { ActivityIndicator } from 'react-native';
 
+import { useProductFiles } from '@/features/import/useProductFiles';
 import { getSettings } from '@/services/settings';
-import { spacing } from '@/theme';
+import { colors, spacing } from '@/theme';
 import { Card, ListRow, Screen, Section, Txt, useBranches, useQuery, type IconName } from '@/ui';
 
-/** `multi`: yalnızca birden çok şube varken görünür */
-const SECTIONS: { title: string; items: { title: string; subtitle: string; icon: IconName; href: Href; multi?: boolean }[] }[] = [
+/** `multi`: yalnızca birden çok şube varken görünür; 'export': ürün listesini Excel olarak paylaşır */
+const SECTIONS: { title: string; items: { title: string; subtitle: string; icon: IconName; href: Href | 'export'; multi?: boolean }[] }[] = [
   {
     title: 'Stok', items: [
       { title: 'Stok durumu', subtitle: 'Miktarlar, stok değeri, giriş ve çıkış', icon: 'cube-outline', href: '/stock' },
@@ -25,6 +27,8 @@ const SECTIONS: { title: string; items: { title: string; subtitle: string; icon:
     title: 'Katalog', items: [
       { title: 'Kategoriler', subtitle: 'Kategoriler ve ürün grupları', icon: 'folder-outline', href: '/categories' },
       { title: 'Tedarikçiler', subtitle: 'Firmalar ve alış geçmişleri', icon: 'business-outline', href: '/suppliers' },
+      { title: 'Excel’den ürün aktar', subtitle: 'Ürünleri dosyadan ekleyin ya da güncelleyin', icon: 'cloud-download-outline', href: '/product/import' },
+      { title: 'Ürün listesini Excel’e aktar', subtitle: 'Düzenleyip geri aktarabileceğiniz liste', icon: 'share-outline', href: 'export' },
     ],
   },
   {
@@ -46,6 +50,7 @@ const SECTIONS: { title: string; items: { title: string; subtitle: string; icon:
 export default function MoreScreen() {
   const { data } = useQuery(getSettings);
   const multi = useBranches()?.multi;
+  const files = useProductFiles();
   return (
     <Screen topInset>
       <Txt variant="title" accessibilityRole="header">{data?.businessName || 'Diğer'}</Txt>
@@ -53,7 +58,9 @@ export default function MoreScreen() {
         <Section key={section.title} title={section.title}>
           <Card style={{ paddingVertical: spacing.xs, gap: 0 }}>
             {section.items.filter((item) => multi || !item.multi).map((item) => (
-              <ListRow key={item.title} title={item.title} subtitle={item.subtitle} icon={item.icon} chevron onPress={() => router.push(item.href)} />
+              <ListRow key={item.title} title={item.title} subtitle={item.subtitle} icon={item.icon} chevron={item.href !== 'export'}
+                right={item.href === 'export' && files.busy ? <ActivityIndicator color={colors.primary} /> : undefined}
+                onPress={() => (item.href === 'export' ? files.shareList() : router.push(item.href))} />
             ))}
           </Card>
         </Section>

@@ -19,25 +19,32 @@ const TYPES: Record<ExportFormat, { mimeType: string; UTI: string }> = {
 
 /** Raporu dosyaya yazıp paylaşım menüsünü açar. Webde dosya indirilir; PDF için yazdırma penceresi açılır. */
 export async function exportReport(doc: ExportDoc, format: ExportFormat): Promise<void> {
-  const name = `${doc.fileName}.${format}`;
-  if (Platform.OS === 'web') {
-    if (format === 'pdf') return printOnWeb(toHtml(doc));
-    return downloadOnWeb(format === 'csv' ? toCsv(doc) : toXlsx(doc), name, TYPES[format].mimeType);
-  }
+  if (format === 'pdf' && Platform.OS === 'web') return printOnWeb(toHtml(doc));
+  await share(`${doc.fileName}.${format}`, format, doc.title, async (file) => {
+    if (format !== 'pdf') return format === 'csv' ? toCsv(doc) : toXlsx(doc);
+    const { uri } = await printToFileAsync({ html: toHtml(doc), width: 595, height: 842, margins: { top: 32, bottom: 32, left: 28, right: 28 } });
+    await new File(uri).move(file!);
+    return null;
+  });
+}
+/** Hazır .xlsx içeriğini paylaşır; webde indirir. `name` uzantısızdır. */
+export const shareXlsx = (bytes: Uint8Array, name: string, title: string): Promise<void> => share(`${name}.xlsx`, 'xlsx', title, async () => bytes);
+
+/** `make` içeriği döner ya da dosyayı kendisi yerine koyup null döner. */
+async function share(name: string, format: ExportFormat, title: string, make: (file: File | null) => Promise<string | Uint8Array | null>): Promise<void> {
+  if (Platform.OS === 'web') return downloadOnWeb((await make(null))!, name, TYPES[format].mimeType);
   if (!(await isAvailableAsync())) throw new AppError('Bu cihazda dosya paylaşımı kullanılamıyor.');
   const directory = new Directory(Paths.cache, 'exports');
   if (!directory.exists) directory.create({ intermediates: true });
   removeOld(directory);
   const file = new File(directory, name);
   if (file.exists) file.delete();
-  if (format === 'pdf') {
-    const { uri } = await printToFileAsync({ html: toHtml(doc), width: 595, height: 842, margins: { top: 32, bottom: 32, left: 28, right: 28 } });
-    await new File(uri).move(file);
-  } else {
+  const content = await make(file);
+  if (content !== null) {
     file.create();
-    await file.write(format === 'csv' ? toCsv(doc) : toXlsx(doc));
+    await file.write(content);
   }
-  await shareAsync(file.uri, { ...TYPES[format], dialogTitle: doc.title });
+  await shareAsync(file.uri, { ...TYPES[format], dialogTitle: title });
 }
 
 /** Paylaşılan uygulama dosyayı hâlâ okuyor olabilir; yalnızca bir günden eskiler silinir. */

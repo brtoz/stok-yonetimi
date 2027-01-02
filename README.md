@@ -5,6 +5,7 @@ Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakat�
 ## Özellikler
 
 - **Ürünler:** barkod tarama, alternatif barkodlar, fotoğraf, kategori ve grup, fiyat geçmişi
+- **Excel'den aktarım:** ürünleri Excel/CSV dosyasından toplu ekleme ve güncelleme, ürün listesini Excel'e alma
 - **Satış:** art arda barkod okutma, indirim, para üstü, bölünmüş ödeme, iptal ve iade, unutulan satışı gününe ekleme
 - **Alış:** tedarikçi, fatura, kısmi ödeme ve borç takibi
 - **Stok:** giriş, çıkış, fire, sayım ve değiştirilemeyen hareket kaydı
@@ -20,6 +21,17 @@ Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakat�
 Google Drive yedeği için bir kez Google Cloud kurulumu gerekir: [docs/GOOGLE_DRIVE.md](docs/GOOGLE_DRIVE.md). Kurulum yapılmadan uygulamanın geri kalanı çalışır.
 
 Şubeler aynı telefondadır; birden çok telefon arasında eşitleme yoktur. Yedekler uygulama tarafından şifrelenmez.
+
+## Ürünleri Excel'den aktarma
+
+Ürünler sekmesinde sağ üstteki üç nokta ya da Diğer > Excel'den ürün aktar.
+
+1. Kasa veya muhasebe programınızdan ürün listesini **.xlsx** ya da **CSV** olarak alın. Eski **.xls** dosyasını Excel'de açıp "Farklı kaydet" ile .xlsx yapın. Listeniz yoksa aynı ekrandaki boş şablonu doldurun.
+2. Her ürün ayrı satırda olsun. Ürün adı ve satış fiyatı gerekir; barkod, kategori, birim, alış fiyatı, KDV ve stok isteğe bağlıdır. Başlıkların adı ve sırası önemli değildir, tanınmayanı siz seçersiniz.
+3. Barkod sütunu Excel'de `8,69E+12` gibi görünüyorsa sütunu Sayı (ondalıksız) ya da Metin biçimine çevirip kaydedin.
+4. Önizlemeyi kontrol edip onaylayın. Onaydan önce hiçbir şey kaydedilmez. Aktarılamayan satırları nedenleriyle Excel dosyası olarak alıp düzeltebilirsiniz.
+
+Aynı dosyayı yeniden aktarmak ürünleri çoğaltmaz. Kayıtlı ürünlerin stoku aktarımla hiç değişmez; bunun için stok sayımı yapın. Toplu fiyat değişikliği için ürün listesini Excel'e aktarın, fiyatları düzenleyin, geri aktarırken "Mevcut ürünleri de güncelle"yi seçin. Önce yedek alın.
 
 ## Geliştirme
 

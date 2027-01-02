@@ -5,7 +5,7 @@ import { costTotal, formatQty, QTY } from '@/lib/numbers';
 import { blankToNull } from '@/lib/text';
 
 import { isFractional, type MovementType } from './domain';
-import { getSettings } from './settings';
+import { getSettings, type Settings } from './settings';
 
 export interface StockMovement {
   id: number;
@@ -59,7 +59,10 @@ interface MovementInput {
   /** Çıkışta önce bu alıştan gelen partiler tüketilir; transfer ya da iadeyle dönmüş olanlar dahil (alış iptali). */
   preferPurchaseId?: number;
   now?: number;
+  /** Toplu kayıtta ayar ve şube her satırda yeniden okunmasın; aynı transaction içinde `movementContext` ile alınır. */
+  context?: MovementContext;
 }
+export interface MovementContext { settings: Settings; branch: { id: number; name: string } }
 
 interface StockRow {
   name: string;
@@ -102,6 +105,16 @@ const batchCosts = async (tx: Db, productId: number): Promise<{ cost: number | n
     `SELECT CAST(ROUND(SUM(1.0 * remaining * unit_cost_x100) / SUM(remaining)) AS INTEGER) AS cost, MIN(unit_cost_x100) AS low, MAX(unit_cost_x100) AS high
        FROM product_batches WHERE product_id = ? AND remaining > 0`, [productId]))!;
 
+/** Hareketin yazılacağı açık şube; verilmezse etkin şube. */
+export async function movementContext(tx: Db, branchId?: number): Promise<MovementContext> {
+  const settings = await getSettings(tx);
+  const branch = await tx.get<{ id: number; name: string; is_active: number }>('SELECT id, name, is_active FROM branches WHERE id = ?', [branchId ?? settings.activeBranchId]);
+  if (!branch) throw new AppError('Şube bulunamadı.', 'not_found');
+  // Kapalı şubeye giren mal satılamaz ve taşınamaz hâlde kalırdı.
+  if (!branch.is_active) throw new AppError(`${branch.name} şubesi kapalı, stok hareketi yazılamaz. Önce şubeyi açın.`, 'closed_branch');
+  return { settings, branch };
+}
+
 /**
  * Stoku değiştiren TEK yer. Hareket kaydı, toplam ve şube stoku, ortalama maliyet
  * ve partiler birlikte güncellenir; mutlaka `db.tx` içinde çağrılmalıdır.
@@ -117,12 +130,8 @@ export async function applyMovement(tx: Db, input: MovementInput) {
   if (!product) throw new AppError('Ürün bulunamadı.', 'not_found');
   assertQuantity(Math.abs(quantity), product.unit, product.name);
 
-  const settings = await getSettings(tx);
-  const branchId = input.branchId ?? settings.activeBranchId;
-  const branch = await tx.get<{ name: string; is_active: number }>('SELECT name, is_active FROM branches WHERE id = ?', [branchId]);
-  if (!branch) throw new AppError('Şube bulunamadı.', 'not_found');
-  // Kapalı şubeye giren mal satılamaz ve taşınamaz hâlde kalırdı.
-  if (!branch.is_active) throw new AppError(`${branch.name} şubesi kapalı, stok hareketi yazılamaz. Önce şubeyi açın.`, 'closed_branch');
+  const { settings, branch } = input.context ?? (await movementContext(tx, input.branchId));
+  const branchId = branch.id;
 
   const stock = product.stock_quantity;
   const newStock = stock + quantity;

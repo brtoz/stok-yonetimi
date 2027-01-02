@@ -45,6 +45,18 @@ export interface Settings {
   lastRestoreAt: number | null;
   /** Yarım kalan işlerin ait olduğu veritabanı; her geri yüklemede değişir, önceki taslaklar geçersiz kalır */
   draftScope: string;
+  /** Excel'den ürün aktarımında son kullanılan sütun seçimleri, en yenisi başta */
+  productImports: SavedImport[];
+}
+export interface SavedImport {
+  /** Dosyanın başlık satırından hesaplanır */
+  signature: string;
+  /** Alan -> sütun sırası */
+  columns: Record<string, number | number[]>;
+  purchaseVat: 'included' | 'excluded';
+  saleVat: 'included' | 'excluded';
+  /** Dosyadaki birim yazımı -> uygulamadaki birim */
+  units: Record<string, string>;
 }
 export const DEFAULT_SETTINGS: Settings = {
   businessName: '',
@@ -76,6 +88,7 @@ export const DEFAULT_SETTINGS: Settings = {
   backupReminderDays: 7,
   lastRestoreAt: null,
   draftScope: '',
+  productImports: [],
 };
 
 export async function getSettings(db: Db): Promise<Settings> {

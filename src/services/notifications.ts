@@ -4,6 +4,7 @@ import { formatMoney, formatQty } from '@/lib/numbers';
 
 import { getBackupState } from './backupReminder';
 import { daysUntil } from './batches';
+import { IMPORTED_PRICE } from './products';
 import { getSettings, updateSettings, type Settings } from './settings';
 
 /*
@@ -159,14 +160,29 @@ async function currentStates(db: Db, settings: Settings, now: number): Promise<C
 
 const PRICE_LABELS = { purchase: 'Alış fiyatı', sale: 'Satış fiyatı', discount: 'İndirimli fiyat' } as const;
 async function priceChanges(db: Db, after: number): Promise<(Candidate & { historyId: number })[]> {
-  const rows = await db.all<{ id: number; product_id: number; name: string; kind: keyof typeof PRICE_LABELS; old_price: number | null; new_price: number | null }>(
-    `SELECT h.id, h.product_id, p.name, h.kind, h.old_price, h.new_price FROM price_history h JOIN products p ON p.id = h.product_id
+  const rows = await db.all<{ id: number; product_id: number; name: string; source: string; created_at: number; kind: keyof typeof PRICE_LABELS; old_price: number | null; new_price: number | null }>(
+    `SELECT h.id, h.product_id, p.name, h.source, h.created_at, h.kind, h.old_price, h.new_price FROM price_history h JOIN products p ON p.id = h.product_id
       WHERE h.id > ? AND h.source <> ? ORDER BY h.id`, [after, FIRST_PRICE_SOURCE]);
   const money = (value: number | null) => (value === null ? 'yok' : formatMoney(value));
-  return rows.map((r) => ({
-    historyId: r.id, key: `price:${r.id}`, kind: 'price', route: `/product/${r.product_id}`,
-    title: `${r.name}: fiyat değişti`, body: `${PRICE_LABELS[r.kind]} ${money(r.old_price)} → ${money(r.new_price)}`,
-  }));
+  // Excel aktarımı yüzlerce fiyatı aynı anda değiştirebilir; hepsi tek kayıtta toplanır.
+  const imports = new Map<number, Set<number>>();
+  for (const r of rows) if (r.source === IMPORTED_PRICE) imports.set(r.created_at, (imports.get(r.created_at) ?? new Set()).add(r.product_id));
+  const list: (Candidate & { historyId: number })[] = [];
+  for (const r of rows) {
+    const products = r.source === IMPORTED_PRICE ? imports.get(r.created_at)! : null;
+    if (products && products.size > 1) {
+      const key = `price:import:${r.created_at}`;
+      const same = list.find((c) => c.key === key);
+      if (same) same.historyId = r.id;
+      else list.push({ historyId: r.id, key, kind: 'price', route: '/products', title: `${products.size} ürünün fiyatı değişti`, body: 'Excel aktarımıyla güncellendi.' });
+      continue;
+    }
+    list.push({
+      historyId: r.id, key: `price:${r.id}`, kind: 'price', route: `/product/${r.product_id}`,
+      title: `${r.name}: fiyat değişti`, body: `${PRICE_LABELS[r.kind]} ${money(r.old_price)} → ${money(r.new_price)}`,
+    });
+  }
+  return list;
 }
 const lastPriceId = async (db: Db) => (await db.get<{ id: number }>('SELECT COALESCE(MAX(id), 0) AS id FROM price_history'))!.id;
 const setPriceMark = (db: Db, id: number) => db.run('INSERT INTO counters (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [PRICE_MARK, id]);
@@ -189,7 +205,7 @@ async function findChanges(db: Db, now: number): Promise<Changes> {
     else {
       const changes = await priceChanges(db, mark.value);
       added.push(...changes);
-      priceMark = changes.at(-1)?.historyId ?? null;
+      priceMark = changes.length ? Math.max(...changes.map((c) => c.historyId)) : null;
     }
   }
   return { added, ended, priceMark };

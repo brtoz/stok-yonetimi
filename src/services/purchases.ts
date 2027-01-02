@@ -156,7 +156,7 @@ export function cancelPurchase(db: Db, id: number): Promise<void> {
           WHERE i.product_id = ? AND i.unit_price > 0 AND p.status = 'completed' ORDER BY p.purchase_day DESC, i.id DESC LIMIT 1`, [productId]);
       const manual = await tx.get<{ price: number; at: number }>(
         `SELECT new_price AS price, created_at AS at FROM price_history
-          WHERE product_id = ? AND kind = 'purchase' AND source IN (?, ?) ORDER BY id DESC LIMIT 1`, [productId, ...MANUAL_PRICE_SOURCES]);
+          WHERE product_id = ? AND kind = 'purchase' AND source IN (${MANUAL_PRICE_SOURCES.map(() => '?').join(',')}) ORDER BY id DESC LIMIT 1`, [productId, ...MANUAL_PRICE_SOURCES]);
       const product = (await tx.get<{ purchase_price: number; stock_quantity: number }>('SELECT purchase_price, stock_quantity FROM products WHERE id = ?', [productId]))!;
       const price = (last && manual ? (manual.at > last.at ? manual : last) : (last ?? manual))?.price ?? product.purchase_price;
       await recordPrice(tx, productId, 'purchase', product.purchase_price, price, `Alış #${id} iptali`);

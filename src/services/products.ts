@@ -5,7 +5,7 @@ import { AppError } from '@/lib/errors';
 import { blankToNull, likePattern, searchKey } from '@/lib/text';
 
 import type { Unit } from './domain';
-import { applyMovement, singlePiece } from './stock';
+import { applyMovement, singlePiece, type MovementContext } from './stock';
 
 export interface Product {
   id: number;
@@ -167,33 +167,38 @@ export async function getBarcodes(db: Db, productId: number): Promise<string[]> 
   return rows.map((r) => r.barcode);
 }
 
-async function writeBarcodes(tx: Db, productId: number, input: string[]): Promise<void> {
+async function writeBarcodes(tx: Db, productId: number, input: string[], isNew = false): Promise<void> {
   const barcodes = [...new Set(input.map(normalizeBarcode).filter(Boolean))];
-  for (const barcode of barcodes) {
-    const owner = await tx.get<{ id: number; name: string }>(
-      'SELECT p.id, p.name FROM product_barcodes b JOIN products p ON p.id = b.product_id WHERE b.barcode = ? AND p.id <> ?',
-      [barcode, productId],
-    );
-    if (owner) throw new AppError(`${barcode} barkodu "${owner.name}" ürününde kayıtlı.`, 'duplicate_barcode', { productId: owner.id });
+  if (!isNew) {
+    const current = await getBarcodes(tx, productId);
+    if (current.length === barcodes.length && current.every((code, i) => code === barcodes[i])) return;
   }
-  await tx.run('DELETE FROM product_barcodes WHERE product_id = ?', [productId]);
-  for (const [index, barcode] of barcodes.entries()) {
-    await tx.run('INSERT INTO product_barcodes (barcode, product_id, is_primary) VALUES (?,?,?)', [barcode, productId, index === 0 ? 1 : 0]);
-  }
+  const owner = barcodes.length ? await tx.get<{ id: number; name: string; barcode: string }>(
+    `SELECT p.id, p.name, b.barcode FROM product_barcodes b JOIN products p ON p.id = b.product_id
+      WHERE b.barcode IN (${barcodes.map(() => '?').join(',')}) AND p.id <> ? LIMIT 1`, [...barcodes, productId]) : null;
+  if (owner) throw new AppError(`${owner.barcode} barkodu "${owner.name}" ürününde kayıtlı.`, 'duplicate_barcode', { productId: owner.id });
+  if (!isNew) await tx.run('DELETE FROM product_barcodes WHERE product_id = ?', [productId]);
+  if (!barcodes.length) return;
+  await tx.run(`INSERT INTO product_barcodes (barcode, product_id, is_primary) VALUES ${barcodes.map(() => '(?,?,?)').join(',')}`,
+    barcodes.flatMap((barcode, index) => [barcode, productId, index === 0 ? 1 : 0]));
 }
 
 const FIRST_PRICE = 'İlk kayıt';
 const EDITED_PRICE = 'Ürün düzenleme';
-/** Fiyat geçmişinde alıştan değil, elle girilen fiyatların kaynağı */
-export const MANUAL_PRICE_SOURCES = [FIRST_PRICE, EDITED_PRICE] as const;
+export const IMPORTED_PRICE = 'Excel aktarımı';
+/** Fiyat geçmişinde alıştan değil, kullanıcının verdiği fiyatların kaynağı */
+export const MANUAL_PRICE_SOURCES = [FIRST_PRICE, EDITED_PRICE, IMPORTED_PRICE] as const;
 
 export async function recordPrice(
-  tx: Db, productId: number, kind: 'purchase' | 'sale' | 'discount', oldPrice: number | null, newPrice: number | null, source: string,
+  tx: Db, productId: number, kind: 'purchase' | 'sale' | 'discount', oldPrice: number | null, newPrice: number | null, source: string, now = Date.now(),
 ): Promise<void> {
-  if (oldPrice === newPrice) return;
-  await tx.run('INSERT INTO price_history (product_id, kind, old_price, new_price, source, created_at) VALUES (?,?,?,?,?,?)', [
-    productId, kind, oldPrice, newPrice, source, Date.now(),
-  ]);
+  await recordPrices(tx, productId, [[kind, oldPrice, newPrice]], source, now);
+}
+async function recordPrices(tx: Db, productId: number, prices: ['purchase' | 'sale' | 'discount', number | null, number | null][], source: string, now: number): Promise<void> {
+  const changed = prices.filter(([, before, after]) => before !== after);
+  if (!changed.length) return;
+  await tx.run(`INSERT INTO price_history (product_id, kind, old_price, new_price, source, created_at) VALUES ${changed.map(() => '(?,?,?,?,?,?)').join(',')}`,
+    changed.flatMap(([kind, before, after]) => [productId, kind, before, after, source, now]));
 }
 
 async function validate(tx: Db, input: ProductInput): Promise<void> {
@@ -208,7 +213,7 @@ async function validate(tx: Db, input: ProductInput): Promise<void> {
   }
 }
 
-const columns = (input: ProductInput): Record<string, SqlValue> => ({
+const columns = (input: ProductInput, now: number): Record<string, SqlValue> => ({
   name: input.name.trim(),
   search_name: searchKey(`${input.name} ${input.brand ?? ''}`),
   description: blankToNull(input.description),
@@ -226,32 +231,39 @@ const columns = (input: ProductInput): Record<string, SqlValue> => ({
   location: blankToNull(input.location),
   track_expiry: input.trackExpiry ? 1 : 0,
   expiry_alert_days: input.expiryAlertDays ?? null,
-  updated_at: Date.now(),
+  updated_at: now,
 });
 
-export function createProduct(db: Db, input: ProductInput): Promise<number> {
+/** Toplu aktarımda bütün ürünlere aynı değerler verilir. */
+export interface ProductWriteOptions {
+  /** Başlangıç stokunun şubesi; verilmezse etkin şube */
+  movement?: MovementContext;
+  /** Fiyat değişikliğinin geçmişte görünen kaynağı */
+  source?: string;
+  now?: number;
+}
+
+export function createProduct(db: Db, input: ProductInput, { movement, now = Date.now() }: ProductWriteOptions = {}): Promise<number> {
   return db.tx(async (tx) => {
     await validate(tx, input);
-    const row = { ...columns(input), avg_cost_x100: input.purchasePrice * 100, created_at: Date.now() };
+    const row = { ...columns(input, now), avg_cost_x100: input.purchasePrice * 100, created_at: now };
     const keys = Object.keys(row);
     const { lastId: id } = await tx.run(
       `INSERT INTO products (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`, Object.values(row));
-    await writeBarcodes(tx, id, input.barcodes);
-    await recordPrice(tx, id, 'purchase', null, input.purchasePrice, FIRST_PRICE);
-    await recordPrice(tx, id, 'sale', null, input.salePrice, FIRST_PRICE);
-    await recordPrice(tx, id, 'discount', null, input.discountPrice ?? null, FIRST_PRICE);
+    await writeBarcodes(tx, id, input.barcodes, true);
+    await recordPrices(tx, id, [['purchase', null, input.purchasePrice], ['sale', null, input.salePrice], ['discount', null, input.discountPrice ?? null]], FIRST_PRICE, now);
     if (input.initialStock) {
       await applyMovement(tx, {
         productId: id, type: 'manual_in', quantity: input.initialStock, unitCostX100: input.purchasePrice * 100,
         pieces: [singlePiece(input.initialStock, input.purchasePrice * 100, { expiryDate: input.initialExpiry, batchNumber: input.initialBatchNumber })],
-        referenceType: 'opening', description: 'Başlangıç stoku',
+        referenceType: 'opening', description: 'Başlangıç stoku', context: movement, now,
       });
     }
     return id;
   });
 }
 
-export function updateProduct(db: Db, id: number, input: ProductInput): Promise<void> {
+export function updateProduct(db: Db, id: number, input: ProductInput, { source = EDITED_PRICE, now = Date.now() }: ProductWriteOptions = {}): Promise<void> {
   return db.tx(async (tx) => {
     await validate(tx, input);
     const old = await tx.get<Product>('SELECT * FROM products WHERE id = ?', [id]);
@@ -260,7 +272,7 @@ export function updateProduct(db: Db, id: number, input: ProductInput): Promise<
       const used = await tx.get('SELECT 1 AS x FROM stock_movements WHERE product_id = ? LIMIT 1', [id]);
       if (used) throw new AppError('Stok hareketi olan ürünün ölçü birimi değiştirilemez.');
     }
-    const row: Record<string, SqlValue> = columns(input);
+    const row: Record<string, SqlValue> = columns(input, now);
     // Stoku olmayan üründe maliyet, elle girilen alış fiyatından başlar.
     if (old.stock_quantity <= 0) row.avg_cost_x100 = input.purchasePrice * 100;
     else if (old.avg_cost_x100 === 0 && old.purchase_price === 0 && input.purchasePrice > 0) {
@@ -271,9 +283,9 @@ export function updateProduct(db: Db, id: number, input: ProductInput): Promise<
     const keys = Object.keys(row);
     await tx.run(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, [...Object.values(row), id]);
     await writeBarcodes(tx, id, input.barcodes);
-    await recordPrice(tx, id, 'purchase', old.purchase_price, input.purchasePrice, EDITED_PRICE);
-    await recordPrice(tx, id, 'sale', old.sale_price, input.salePrice, EDITED_PRICE);
-    await recordPrice(tx, id, 'discount', old.discount_price, input.discountPrice ?? null, EDITED_PRICE);
+    await recordPrices(tx, id, [
+      ['purchase', old.purchase_price, input.purchasePrice], ['sale', old.sale_price, input.salePrice], ['discount', old.discount_price, input.discountPrice ?? null],
+    ], source, now);
   });
 }
 

@@ -2,12 +2,13 @@ import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, FlatList, Pressable, StyleSheet, View } from 'react-native';
 
+import { useProductFiles } from '@/features/import/useProductFiles';
 import { DEFAULT_FILTER, FilterSheet, SortSheet, type ListFilter } from '@/features/products/FilterSheet';
 import { ProductCard } from '@/features/products/ProductCard';
 import { getCategory } from '@/services/categories';
 import { countProducts, listProducts, PRODUCT_SORTS, type StockFilter } from '@/services/products';
 import { colors, radius, spacing } from '@/theme';
-import { BranchFilter, Chip, ChipRow, EmptyState, ErrorState, Icon, IconButton, Loading, Screen, SearchBar, Txt, useBranches, useDebounced, useQuery, type IconName } from '@/ui';
+import { BranchFilter, Button, Chip, ChipRow, EmptyState, ErrorState, Icon, IconButton, ListRow, Loading, Screen, SearchBar, Sheet, Txt, useBranches, useDebounced, useQuery, type IconName } from '@/ui';
 
 const PAGE = 50;
 const STOCK_FILTERS: { value: StockFilter; label: string }[] = [
@@ -24,7 +25,8 @@ export default function ProductsScreen() {
   const multi = useBranches()?.multi;
   const branchId = multi && branch ? branch : undefined;
   const [paging, setPaging] = useState({ key: '', pages: 1 });
-  const [sheet, setSheet] = useState<'sort' | 'filter' | null>(null);
+  const [sheet, setSheet] = useState<'sort' | 'filter' | 'excel' | null>(null);
+  const files = useProductFiles();
 
   // Sekme açık kaldığı için ?stock= bir kez uygulanıp adresten silinir; aynı bağlantı sonra yeniden çalışır.
   const [applied, setApplied] = useState<string>();
@@ -70,7 +72,14 @@ export default function ProductsScreen() {
 
   const empty = () => {
     if (!data) return undefined;
-    if (!data.any) return <EmptyState icon="cube-outline" title="Henüz ürün yok" message="İlk ürününüzü ekleyin ya da barkodunu tarayın." action={{ label: 'Ürün ekle', onPress: () => router.push('/product/new') }} />;
+    if (!data.any) {
+      return (
+        <View>
+          <EmptyState icon="cube-outline" title="Henüz ürün yok" message="İlk ürününüzü ekleyin ya da hazır ürün listenizi Excel dosyasından aktarın." action={{ label: 'Ürün ekle', onPress: () => router.push('/product/new') }} />
+          <Button kind="secondary" icon="document-text-outline" title="Excel’den ürün aktar" onPress={() => router.push('/product/import')} style={styles.emptyImport} />
+        </View>
+      );
+    }
     if (data.hidden) return <EmptyState icon="archive-outline" title="Aktif ürünlerde sonuç yok" message={`Pasif ürünlerde ${data.hidden} sonuç var.`} action={{ label: 'Pasif ürünleri göster', onPress: () => patch({ archived: true }) }} />;
     return <EmptyState icon="search-outline" title="Eşleşen ürün yok" message="Aramayı veya filtreleri değiştirin." action={{ label: 'Filtreleri temizle', onPress: reset }} />;
   };
@@ -80,6 +89,7 @@ export default function ProductsScreen() {
       <View style={styles.header}>
         <View style={styles.titleRow}>
           <Txt variant="title" accessibilityRole="header" style={styles.flex}>Ürünler</Txt>
+          {files.busy ? <ActivityIndicator color={colors.primary} style={styles.busy} /> : <IconButton name="ellipsis-vertical" label="Excel işlemleri" onPress={() => setSheet('excel')} />}
           <IconButton name="add" label="Ürün ekle" color="#FFF" onPress={() => router.push('/product/new')} style={styles.add} />
         </View>
         <SearchBar value={search} onChangeText={setSearch} placeholder="Ürün adı, marka veya barkod" onScan={() => router.push('/scan')} />
@@ -100,6 +110,13 @@ export default function ProductsScreen() {
       )}
       <SortSheet visible={sheet === 'sort'} onClose={() => setSheet(null)} filter={filter} onChange={patch} />
       <FilterSheet visible={sheet === 'filter'} onClose={() => setSheet(null)} filter={filter} onChange={patch} />
+      <Sheet visible={sheet === 'excel'} onClose={() => setSheet(null)} title="Excel işlemleri">
+        <View>
+          <ListRow icon="cloud-download-outline" title="Excel’den ürün aktar" subtitle="Ürünleri dosyadan ekleyin ya da güncelleyin" chevron onPress={() => { setSheet(null); router.push('/product/import'); }} />
+          <ListRow icon="share-outline" title="Ürün listesini Excel’e aktar" subtitle="Bütün ürünler, pasifler dahil" onPress={() => { setSheet(null); files.shareList(); }} />
+          <ListRow icon="document-outline" title="Boş şablonu al" subtitle="Doldurup aktarabileceğiniz örnek dosya" onPress={() => { setSheet(null); files.shareTemplate(); }} />
+        </View>
+      </Sheet>
     </Screen>
   );
 }
@@ -117,6 +134,8 @@ const styles = StyleSheet.create({
   header: { paddingHorizontal: spacing.lg, gap: spacing.sm },
   titleRow: { flexDirection: 'row', alignItems: 'center' },
   add: { backgroundColor: colors.primary, borderRadius: radius.md },
+  busy: { width: 44, height: 44 },
+  emptyImport: { alignSelf: 'center', minWidth: 220 },
   tools: { flexDirection: 'row', alignItems: 'center', gap: spacing.lg },
   tool: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 4 },
   toolText: { fontWeight: '600' },

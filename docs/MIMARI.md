@@ -40,6 +40,17 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 - **Transfer** malı maliyeti, SKT'si ve parti numarasıyla taşır; toplam stoku, ortalama maliyeti ve kârı değiştirmez.
 - **Şema değişikliği** yeni bir sürüm olarak eklenir (`MIGRATIONS`). Yayımlanmış bir sürümün SQL'i değiştirilmez; eski yedekler geri yüklenirken yükseltilir.
 
+## Excel'den ürün aktarımı
+
+- Akış `src/features/import/` içindedir: `read.ts` dosyayı okur ve sütunları tanır, `plan.ts` veritabanına dokunmadan planı kurar, `service.ts` planı yazar. Ekranlar yalnızca planı gösterir.
+- **Plan yazılırken yeniden kurulur.** `importProducts` aynı işlem içinde planı güncel kayıtlarla karşılaştırır; fark varsa hiçbir şey yazmaz. Yazma tek işlemdir ve `createProduct` / `updateProduct` üzerinden geçer.
+- **Kayıtlı ürünün stoku aktarımla değişmez,** boş hücre kayıtlı değeri silmez, dosyadaki 0 fiyat yok sayılır. Barkod eklenir, silinmez.
+- **Hangi ürün olduğu kesin olmayan satır yazılmaz.** Önce barkoda bakılır; barkodsuz satırda ad yalnızca tek ürüne uyuyorsa geçerlidir.
+- **Excel'deki sayı hücresi kesin değerdir.** Metin yazımdaki "1,234" gibi belirsizlikler sütunun geri kalanından çözülür, çözülemezse satır uyarılır ya da reddedilir.
+- Ürün listesi aynı sütunlarla dışa aktarılır. Aktarımın okuduğu bir alan eklenirse `productListFile` ve şablon da değişmelidir; gidiş dönüş testi bunu denetler.
+- Sihirbaz tek ekrandır (`src/app/product/import.tsx`); adımlar arasında taşınan seçimler `ImportSession` içindedir. Geri tuşu bir adım geri gider, seçimler durur. Önizleme, seçenek ya da kayıtlar değişince planı yeniden kurar; plan güncel değilken kaydetme düğmesi kapalıdır.
+- Uzun adımlar `Steps` üreteçleridir (`src/lib/steps.ts`): ilerleme bildirir, ekranın çizilmesi için ara verir.
+
 ## Arka plan ve bildirimler
 
 - Bildirimler yereldir, sunucu yoktur. Olaylar `notifications` tablosuna `dedupe_key` ile bir kez yazılır; durum düzelip tekrar bozulursa yeniden bildirilir.
