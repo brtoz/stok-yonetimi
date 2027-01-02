@@ -73,6 +73,21 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 - SKT, POS, ödeme sözü ve gün sonu bildirimleri önceden zamanlanır; Android'in arka plan görevini ne zaman çalıştıracağı belli olmadığı için ona dayanmaz.
 - Arka plan görevi `index.js` içinde yüklenir. Ekran çizilmeden başlatıldığında da tanımlı olması için bu satır kaldırılmamalıdır.
 
+## Giriş ve profiller
+
+- Sunucu (Supabase) yalnızca hesapları tutar. Kod `src/features/auth/` içindedir: `api.ts` HTTP katmanı, `session.ts` oturum kuralları (React'ten bağımsız, sahte sunucuyla test edilir), `config.ts` ayar denetimi. Sunucu tarafı `supabase/` klasöründedir.
+- Resmî istemci yerine doğrudan `fetch` kullanılır: beş uç yeterlidir, hangi hatanın çıkış yaptıracağı ve anahtarın ne zaman kaydedileceği bu kodda görünür. Tek ek paket `expo-secure-store`'dur.
+- **Kapı `_layout.tsx` içindedir.** Giriş yapılmamışken ya da yönetici girmişken yönlendirici hiç çizilmez; bağlantı ve bildirim hedefi dahil hiçbir mağaza ekranı açılamaz. `DraftRecovery`, `NotificationService` ve `RecoveryScreen` de yalnızca mağazada yer alır. Yeni ekran için ek denetim gerekmez.
+- **Ayar:** `EXPO_PUBLIC_SUPABASE_URL` ve `EXPO_PUBLIC_SUPABASE_KEY` derlemede koda yazılır. İkisi de boşsa giriş yoktur. Biri eksik ya da yanlışsa hata ekranı açılır; giriş sessizce kapanmaz. Gizli anahtar reddedilir.
+- **Yalnızca kesin yanıt çıkış yaptırır:** geçersiz ya da kapatılmış oturum, silinmiş hesap, profil satırının olmaması. Ağ hatası, süre aşımı, 5xx, 429, duraklatılmış proje ve tanınmayan her hata oturumu sürdürür. Yeni hata kodu eklenecekse yeri `SESSION_ENDED` listesidir.
+- **Denetim arka plandadır,** açılışı bekletmez: her açılışta, sonra uygulama öndeyken saatte bir; son deneme başarısızsa daha erken. Ad ve rol değişikliği de burada alınır. Parolası değişen kişi internetsiz telefonda çalışmayı sürdürür, internete ilk bağlandığındaki denetimde çıkar.
+- **Yenileme anahtarı tek kullanımlıktır.** Aynı anda tek yenileme yapılır, yeni anahtar kullanılmadan önce kaydedilir. Arada uygulama kapanırsa telefondaki bir önceki anahtardır ve Supabase onu kabul eder; iki adım geridekini kabul etmez. Bu yüzden kayıt başarısızken yeniden yenilenmez.
+- **Telefonda saklanan:** sunucu adresi, yenileme anahtarı ve profil (1 KB'tan az), `expo-secure-store` içinde; web önizlemesinde `localStorage`. Parola ve erişim anahtarı yazılmaz. Veritabanında ve yedekte oturum bulunmaz.
+- **Çıkış** yalnızca oturumu siler; kayıtlara, taslaklara ve yedeklere dokunmaz. İnternet yoksa sunucudaki oturum açık kalır, parolayı değiştirmek onu da kapatır. Arka plandaki yedek ve zamanlanmış bildirimler çıkıştan sonra da sürer.
+- **Yönetici kendi parolasını değiştirince** sunucu bütün oturumlarını kapatır; uygulama bu telefonda yeni parolayla kendiliğinden yeniden girer. Giremezse nedenini yazarak giriş ekranına döner.
+- Kullanıcı adı `<ad>@stok.invalid` adresine çevrilir. `normalizeUsername` ve alan adı, `supabase/functions/profiles/index.ts` içindekiyle aynı kalmalıdır.
+- `configureAndroidBackup: false`: eklentinin yedek kuralları yalnızca kendi dosyasını sayar ve yeni telefona aktarımda veritabanını dışarıda bırakırdı. Aktarılan oturum yeni telefonda çözülemez, yeniden giriş istenir.
+
 ## Google Drive
 
 `src/features/backup/driveApi.ts` yalnızca HTTP katmanıdır ve sahte Drive ile test edilir; `drive.ts` telefon tarafını bağlar. Yalnızca `drive.file` izni istenir. Eski yedekler, yeni yedek doğrulandıktan sonra ve yalnızca bu kuruluma ait olanlardan silinir.

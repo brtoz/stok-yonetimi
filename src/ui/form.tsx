@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useState, type ComponentProps, type ReactNode } from 'react';
 import { FlatList, KeyboardAvoidingView, Modal, Pressable, StyleSheet, Switch, Text, TextInput, View, type TextInputProps } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -29,6 +29,7 @@ export interface FieldProps extends Omit<TextInputProps, 'onChange' | 'value'> {
   required?: boolean;
   suffix?: string;
   right?: ReactNode;
+  ref?: ComponentProps<typeof TextInput>['ref'];
 }
 export function Field({ label, error, hint, required, suffix, right, style, multiline, ...props }: FieldProps) {
   const [focused, setFocused] = useState(false);
@@ -42,6 +43,14 @@ export function Field({ label, error, hint, required, suffix, right, style, mult
         {right}
       </View>
     </FieldShell>
+  );
+}
+/** Göz düğmesiyle gösterilip gizlenen parola alanı */
+export function PasswordField(props: Omit<FieldProps, 'right' | 'secureTextEntry'>) {
+  const [shown, setShown] = useState(false);
+  return (
+    <Field autoCapitalize="none" autoCorrect={false} spellCheck={false} {...props} secureTextEntry={!shown}
+      right={<IconButton name={shown ? 'eye-off-outline' : 'eye-outline'} label={shown ? 'Parolayı gizle' : 'Parolayı göster'} color={colors.textMuted} onPress={() => setShown(!shown)} style={styles.eye} />} />
   );
 }
 /** Metni üst bileşen tutar; değeri `parseMoney` ile okuyun. */
@@ -186,6 +195,7 @@ const styles = StyleSheet.create({
   focused: { borderColor: colors.primary },
   invalid: { borderColor: colors.danger },
   textInput: { flex: 1, minWidth: 0, fontSize: 16, color: colors.text, paddingVertical: 12, outlineStyle: 'solid', outlineWidth: 0 },
+  eye: { marginRight: -spacing.sm },
   multiline: { minHeight: 84, textAlignVertical: 'top' },
   sheetRoot: { flex: 1, justifyContent: 'flex-end' },
   backdrop: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(17,24,39,0.45)' },

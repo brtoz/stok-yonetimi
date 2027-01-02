@@ -72,7 +72,12 @@ export function FeedbackHost() {
   const [dialog, setDialog] = useState<Pending | null>(null);
   // İçerik, pencere solarken boşalmasın diye kapanınca da durur.
   const [open, setOpen] = useState(false);
-  useEffect(() => { showDialog = (next) => { setDialog(next); setOpen(true); }; }, []);
+  useEffect(() => {
+    let last: Pending | null = null;
+    showDialog = (next) => { last = next; setDialog(next); setOpen(true); };
+    // Yanıtlanmadan kaldırılan pencere vazgeçilmiş sayılır.
+    return () => last?.resolve(null);
+  }, []);
   const answer = (value: string | null) => { dialog?.resolve(value); setOpen(false); };
   return (
     <>

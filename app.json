@@ -64,6 +64,13 @@
           "color": "#315CEB",
           "enableRemoteNotifications": false
         }
+      ],
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": false,
+          "faceIDPermission": false
+        }
       ]
     ],
     "experiments": {

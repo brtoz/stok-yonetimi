@@ -1,6 +1,6 @@
 # Stok Yönetimi
 
-Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakatı uygulaması. Android önceliklidir, internet olmadan çalışır, veriler telefonda kalır.
+Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakatı uygulaması. Android önceliklidir, internet olmadan çalışır, kayıtlar telefonda kalır.
 
 ## Özellikler
 
@@ -18,6 +18,9 @@ Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakat�
 - **Gelişmiş analizler:** ABC, sipariş önerisi, yavaş stok, devir hızı, yoğun saatler, dönem karşılaştırma, kayıplar, birlikte satılanlar
 - **Yarım kalan işler:** uygulama kapansa da sayım, satış sepeti ve alış girişi saklanır; kaldığı yerden devam edilir
 - **Yedekleme:** veritabanı ve görseller tek zip dosyasında; elle paylaşma veya Google Drive'a günlük otomatik yedek; yedek hatırlatması, geri yüklemeyi geri alma ve açılamayan veritabanını kurtarma ekranı
+- **Giriş (isteğe bağlı):** kullanıcı adı ve parola; yönetici hesabı yalnızca profil ekler ve düzenler
+
+Giriş için bir kez Supabase kurulumu gerekir: [docs/GIRIS.md](docs/GIRIS.md). Sunucuda yalnızca hesaplar durur; stok, satış ve müşteriler telefonda kalır. Bir kez giriş yapan telefon internetsiz de açılır. Kurulum yapılmadan uygulama girişsiz çalışır.
 
 Google Drive yedeği için bir kez Google Cloud kurulumu gerekir: [docs/GOOGLE_DRIVE.md](docs/GOOGLE_DRIVE.md). Kurulum yapılmadan uygulamanın geri kalanı çalışır.
 
@@ -57,11 +60,15 @@ Tarayıcıda örnek veriyle denemek için `npx expo start --web` çalıştırıp
 npm run typecheck && npm run lint && npm test
 ```
 
+Giriş ekranını denemek için `.env.example` dosyasını `.env.local` adıyla kopyalayıp doldurun, sonra `npx expo start` komutunu yeniden başlatın.
+
 Telefona kurulabilen APK (Expo hesabı gerekir):
 
 ```bash
 npx eas-cli@latest build --platform android --profile preview
 ```
+
+Bulutta derlenen sürüm `.env.local` dosyasını görmez. Giriş kullanılacaksa iki ayarı derlemeden önce EAS'e de yazın: [docs/GIRIS.md](docs/GIRIS.md). Yazılmazsa uygulama girişsiz derlenir; APK'yı dağıtmadan önce giriş ekranının açıldığını görün.
 
 **Google Play'e çıkmadan önce okuyun:** Elle kurulan APK ile başka anahtarla imzalanan Play sürümü birbirini güncelleyemez; uygulamayı kaldırmak bütün kayıtları siler. Play'e ilk yüklemede mevcut EAS anahtarını verin ya da önce yedek alın: [docs/YAYIN.md](docs/YAYIN.md)
 

@@ -1,0 +1,5 @@
+# Yalnızca Supabase CLI ile kurulumda kullanılır. Gizli bilgi yazılmaz.
+project_id = "stok-yonetimi"
+
+[functions.profiles]
+verify_jwt = true

@@ -1,6 +1,7 @@
 import { router, type Href } from 'expo-router';
 import { ActivityIndicator } from 'react-native';
 
+import { AccountSection } from '@/features/auth/AccountSection';
 import { useProductFiles } from '@/features/import/useProductFiles';
 import { getSettings } from '@/services/settings';
 import { colors, spacing } from '@/theme';
@@ -66,6 +67,7 @@ export default function MoreScreen() {
           </Card>
         </Section>
       ))}
+      <AccountSection />
     </Screen>
   );
 }
