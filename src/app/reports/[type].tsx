@@ -32,8 +32,8 @@ function Report({ type, initialBranch }: { type: ReportType; initialBranch: numb
   const { data, error, refresh } = useQuery((db) => loadReport(db, type, { ...range.range, branchId: branch ?? undefined }, order), [type, branch, range.range.from, range.range.to, order]);
   const controls = (
     <>
-      {type === 'branches' ? null : <BranchFilter value={branch} onChange={setBranch} />}
-      {type === 'expiry' ? null : <RangePicker value={range} onChange={setRange} />}
+      {type === 'branches' || type === 'receivables' ? null : <BranchFilter value={branch} onChange={setBranch} />}
+      {type === 'expiry' || type === 'receivables' ? null : <RangePicker value={range} onChange={setRange} />}
       {type === 'products' ? <Segmented options={ORDERS} value={order} onChange={setOrder} /> : null}
       {type === 'stock' ? <Notice text="Stok değerleri şu anki durumu gösterir. Dönem yalnızca stok hareketlerini etkiler." /> : null}
     </>

@@ -175,7 +175,7 @@ describe('POS', () => {
     const data = await buildDayEnd(db, DAY);
     expect(data.pos).toMatchObject({ total: 4000, card: 1000 });
     expect(posLines(data).map((l) => [l.key, l.difference])).toEqual([['total', 0]]);
-    expect(dayEndReport(data, { businessName: '', createdAt: 0 }).doc.tables[1].rows).toHaveLength(1);
+    expect(dayEndReport(data, { businessName: '', createdAt: 0 }).doc.tables.find((t) => t.title === 'POS karşılaştırması')!.rows).toHaveLength(1);
   });
   it('tek satırlık saatsiz dosya, büyüyen dosyayla yeniden gelince mükerrer olmaz', async () => {
     const read = (text: string) => { const t = parseCsv(text); return parseRows(t, detectLayout(t), { type: 'pos', today: DAY }).rows; };

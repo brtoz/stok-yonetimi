@@ -490,7 +490,125 @@ CREATE VIEW payment_facts AS
     FROM sale_returns r WHERE r.total_amount > 0;
 `;
 
-const MIGRATIONS = [V1, V2];
+/*
+ * Veresiye defteri. Veresiye satış ayrı bir kayıt değildir: satışın 'credit' yöntemli ödeme satırıdır.
+ * Başka tabloların bağlı olduğu tablolar yeniden kurulmaz; yabancı anahtar açıkken eskisini kaldırmak bağlı satırları da siler.
+ */
+const V3 = `
+CREATE TABLE customers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  search_name TEXT NOT NULL,
+  phone TEXT,
+  address TEXT,
+  note TEXT,
+  credit_limit INTEGER CHECK (credit_limit IS NULL OR credit_limit >= 0),
+  promised_day TEXT,                       -- ödeme sözü
+  is_active INTEGER NOT NULL DEFAULT 1,
+  anonymized_at INTEGER,                   -- kişisel bilgileri silindi
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+ALTER TABLE sales ADD COLUMN customer_id INTEGER REFERENCES customers(id);
+CREATE INDEX idx_sales_customer ON sales(customer_id) WHERE customer_id IS NOT NULL;
+-- İadenin borçtan düşülen kısmı; kalanı refund_method ile geri verilmiştir.
+ALTER TABLE sale_returns ADD COLUMN credit_amount INTEGER NOT NULL DEFAULT 0 CHECK (credit_amount >= 0 AND credit_amount <= total_amount);
+
+-- Satış dışındaki veresiye kayıtları. Silinmez, iptal edilir; iptal kendi gününe ters kayıt olarak yansır.
+CREATE TABLE customer_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id INTEGER NOT NULL REFERENCES customers(id),
+  kind TEXT NOT NULL CHECK (kind IN ('collection','opening','correction','payback')),
+  amount INTEGER NOT NULL,                 -- borca etkisi: tahsilat eksi; devir ve para iadesi artı
+  payment_method TEXT CHECK (payment_method IN ('cash','credit_card','debit_card','transfer','other')),
+  payment_reference TEXT,
+  note TEXT,
+  branch_id INTEGER NOT NULL DEFAULT 1,
+  day TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  cancelled_day TEXT,
+  cancelled_at INTEGER,
+  cancel_reason TEXT,
+  CHECK (CASE kind WHEN 'collection' THEN amount < 0 WHEN 'correction' THEN amount <> 0 ELSE amount > 0 END),
+  CHECK ((kind IN ('collection','payback')) = (payment_method IS NOT NULL)),
+  CHECK ((cancelled_day IS NULL) = (cancelled_at IS NULL))
+);
+CREATE INDEX idx_customer_entries_customer ON customer_entries(customer_id);
+CREATE INDEX idx_customer_entries_day ON customer_entries(day);
+CREATE INDEX idx_customer_entries_cancelled ON customer_entries(cancelled_day) WHERE cancelled_day IS NOT NULL;
+CREATE TRIGGER customer_entries_no_update BEFORE UPDATE OF customer_id, kind, amount, payment_method, branch_id, day, at, created_at ON customer_entries
+  BEGIN SELECT RAISE(ABORT, 'Veresiye kaydı değiştirilemez'); END;
+CREATE TRIGGER customer_entries_no_delete BEFORE DELETE ON customer_entries
+  BEGIN SELECT RAISE(ABORT, 'Veresiye kaydı silinemez'); END;
+
+DROP VIEW payment_facts;
+ALTER TABLE sale_payments RENAME TO sale_payments_v2;
+CREATE TABLE sale_payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+  payment_method TEXT NOT NULL CHECK (payment_method IN ('cash','credit_card','debit_card','transfer','other','credit')),
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  payment_reference TEXT
+);
+INSERT INTO sale_payments (id, sale_id, payment_method, amount, payment_reference)
+  SELECT id, sale_id, payment_method, amount, payment_reference FROM sale_payments_v2;
+DROP TABLE sale_payments_v2;
+CREATE INDEX idx_sale_payments_sale ON sale_payments(sale_id);
+CREATE UNIQUE INDEX idx_sale_payments_credit ON sale_payments(sale_id) WHERE payment_method = 'credit';
+
+CREATE VIEW payment_facts AS
+  SELECT 'sale' AS kind, s.sale_day AS day, s.sale_at AS at, s.id AS sale_id, s.id AS ref_id,
+         p.payment_method, p.amount, p.payment_reference, s.branch_id
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id
+  UNION ALL
+  SELECT 'cancel', s.cancelled_day, s.cancelled_at, s.id, s.id, p.payment_method, -p.amount, p.payment_reference, s.branch_id
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id
+   WHERE s.status = 'cancelled'
+  UNION ALL
+  SELECT 'return', r.return_day, r.created_at, r.sale_id, r.id, r.refund_method, r.credit_amount - r.total_amount, NULL, r.branch_id
+    FROM sale_returns r WHERE r.total_amount > r.credit_amount
+  UNION ALL
+  SELECT 'return', r.return_day, r.created_at, r.sale_id, r.id, 'credit', -r.credit_amount, NULL, r.branch_id
+    FROM sale_returns r WHERE r.credit_amount > 0;
+
+-- Müşteri bakiyesinin tek kaynağı: artı tutar borcu büyütür. Yöntemi olan satırlarda kasaya giren para -amount'tur.
+-- source + origin_id bir kaydı iptali ve iadesiyle birlikte toplar; seq aynı andaki kaydı iptalinden önce sıralar.
+CREATE VIEW customer_facts AS
+  SELECT s.customer_id, 'sale' AS kind, 'sale' AS source, s.id AS origin_id, s.id AS ref_id, s.sale_day AS day, s.sale_at AS at, 0 AS seq,
+         p.amount, NULL AS payment_method, NULL AS payment_reference, s.branch_id
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id WHERE p.payment_method = 'credit'
+  UNION ALL
+  SELECT s.customer_id, 'cancel', 'sale', s.id, s.id, s.cancelled_day, s.cancelled_at, 1, -p.amount, NULL, NULL, s.branch_id
+    FROM sale_payments p JOIN sales s ON s.id = p.sale_id WHERE p.payment_method = 'credit' AND s.status = 'cancelled'
+  UNION ALL
+  SELECT s.customer_id, 'return', 'sale', s.id, r.id, r.return_day, r.created_at, 1, -r.credit_amount, NULL, NULL, r.branch_id
+    FROM sale_returns r JOIN sales s ON s.id = r.sale_id WHERE r.credit_amount > 0
+  UNION ALL
+  SELECT e.customer_id, e.kind, 'entry', e.id, e.id, e.day, e.at, 0, e.amount, e.payment_method, e.payment_reference, e.branch_id
+    FROM customer_entries e
+  UNION ALL
+  SELECT e.customer_id, e.kind || '_cancel', 'entry', e.id, e.id, e.cancelled_day, e.cancelled_at, 1, -e.amount, e.payment_method, e.payment_reference, e.branch_id
+    FROM customer_entries e WHERE e.cancelled_day IS NOT NULL;
+
+-- Kasaya ve POS'a giren çıkan her şey: satış ödemeleri, tahsilatlar ve müşteriye geri verilen para (artı tutar: para girişi).
+-- 'credit' satırları para değildir; yalnızca veresiyeyi listeleyen kasa raporuyla karşılaştırılır.
+CREATE VIEW till_facts AS
+  SELECT kind, day, at, sale_id, ref_id, NULL AS customer_id, payment_method, amount, payment_reference, branch_id FROM payment_facts
+  UNION ALL
+  SELECT kind, day, at, NULL, id, customer_id, payment_method, -amount, payment_reference, branch_id
+    FROM customer_entries WHERE payment_method IS NOT NULL
+  UNION ALL
+  SELECT kind || '_cancel', cancelled_day, cancelled_at, NULL, id, customer_id, payment_method, amount, payment_reference, branch_id
+    FROM customer_entries WHERE payment_method IS NOT NULL AND cancelled_day IS NOT NULL;
+
+-- Kasa raporunun 'veresiye' satırları: grubu 'other' kalır, rapor toplamında ayrı durur. Önceki raporlar 'other' içinde saymıştır.
+ALTER TABLE pos_reports ADD COLUMN credit_amount INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pos_transactions ADD COLUMN is_credit INTEGER NOT NULL DEFAULT 0;
+`;
+
+const MIGRATIONS = [V1, V2, V3];
 export const SCHEMA_VERSION = MIGRATIONS.length;
 /** Güncel şemadaki tablo ve görünümler. Bir sürüm tablo kaldırırsa burada ayıklanmalıdır. */
 export const SCHEMA_OBJECTS = [...MIGRATIONS.join('\n').matchAll(/CREATE (?:TABLE|VIEW) (\w+)/g)].map((m) => m[1]);

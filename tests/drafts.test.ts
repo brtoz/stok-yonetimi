@@ -15,6 +15,7 @@ const { addToCart, EMPTY_CART, patchLine, readBatchLine } = await import('@/feat
 const { readCart } = await import('@/features/transactions/cart');
 const { initialPayment } = await import('@/features/transactions/payment');
 const { saveOnce } = await import('@/services/drafts');
+const { archiveCustomer, saveCustomer } = await import('@/services/customers');
 const { saveBranch, setBranchActive } = await import('@/services/branches');
 const { getProduct, getProductStats } = await import('@/services/products');
 const { createPurchase, listPurchases } = await import('@/services/purchases');
@@ -215,6 +216,19 @@ describe('satışa devam', () => {
     ]);
   });
 
+  it('veresiye ve müşteri taslakta kalır; arşivlenen müşteri söylenir, müşterisiz eski taslak açılır', async () => {
+    const db = await testDb();
+    const p = await addProduct(db, { initialStock: 10_000 });
+    const customerId = await saveCustomer(db, { name: 'Ayşe Hanım' });
+    const payment = { ...initialPayment(undefined, 6000), method: 'credit' as const };
+    const id = keep(SALE_DRAFT, sale(p, { customerId, payment }));
+    expect(await resumeSale(db, id)).toMatchObject({ content: { customerId, payment }, notes: [] });
+    await archiveCustomer(db, customerId);
+    expect(await resumeSale(db, id)).toMatchObject({ content: { customerId: null }, notes: ['Seçtiğiniz müşteri arşivlenmiş, yeniden seçin.'] });
+    const { customerId: _none, ...old } = sale(p);
+    expect(await resumeSale(db, keep(SALE_DRAFT, old))).toMatchObject({ content: { customerId: null }, notes: [] });
+    expect(PURCHASE_DRAFT.valid({ cart: EMPTY_CART, vatMode: 'included', branchId: 1, supplierId: null, invoice: '', day: '2026-05-10', state: 'paid', paidText: '', method: 'credit', note: '' })).toBe(false);
+  });
   it('ertesi gün açılan satışta gün kaymaz', async () => {
     const db = await testDb();
     const p = await addProduct(db, { initialStock: 10_000 });

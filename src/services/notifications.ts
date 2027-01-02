@@ -4,6 +4,7 @@ import { formatMoney, formatQty } from '@/lib/numbers';
 
 import { getBackupState } from './backupReminder';
 import { daysUntil } from './batches';
+import { getPromises, promiseMessage } from './customers';
 import { IMPORTED_PRICE } from './products';
 import { getSettings, updateSettings, type Settings } from './settings';
 
@@ -16,7 +17,7 @@ import { getSettings, updateSettings, type Settings } from './settings';
  * aynı durum yeniden oluşursa yeniden bildirilir.
  */
 
-export type NotificationKind = 'critical' | 'out' | 'expiry_soon' | 'expiry_today' | 'day_end' | 'pos' | 'price' | 'backup';
+export type NotificationKind = 'critical' | 'out' | 'expiry_soon' | 'expiry_today' | 'day_end' | 'pos' | 'price' | 'backup' | 'promise';
 export interface AppNotification {
   id: number;
   kind: NotificationKind;
@@ -31,12 +32,14 @@ interface Candidate { key: string; kind: NotificationKind; title: string; body: 
 /** Türün ayarlardaki açma/kapama anahtarı */
 export const KIND_SETTING = {
   critical: 'notifyCritical', out: 'notifyOut', expiry_soon: 'notifyExpirySoon', expiry_today: 'notifyExpiryToday',
-  day_end: 'notifyDayEnd', pos: 'notifyPos', price: 'notifyPrice', backup: 'notifyBackup',
+  day_end: 'notifyDayEnd', pos: 'notifyPos', price: 'notifyPrice', backup: 'notifyBackup', promise: 'notifyPromise',
 } as const satisfies Record<NotificationKind, keyof Settings>;
 /** Oluştuğu anda gönderilenler; diğerleri seçilen saatte gelir. */
 const IMMEDIATE: NotificationKind[] = ['out', 'critical', 'price'];
 
 const BACKUP_ROUTE = '/settings/backup';
+/** Söz verenler uyarılar ekranında listelenir. */
+const PROMISE_ROUTE = '/alerts';
 const KEEP_DAYS = 90;
 const PRICE_MARK = 'notify.price';
 const FIRST_PRICE_SOURCE = 'İlk kayıt';
@@ -155,6 +158,11 @@ async function currentStates(db: Db, settings: Settings, now: number): Promise<C
     const { alert, period } = await getBackupState(db, settings, now);
     if (alert) list.push({ key: `backup:${alert.kind}:${period}`, kind: 'backup', route: BACKUP_ROUTE, title: alert.title, body: alert.subtitle });
   }
+
+  // Aynı güne söz veren müşteriler tek kayıttır.
+  if (on('promise')) {
+    for (const { day } of await getPromises(db)) if (day < today) list.push({ key: `promise:${day}`, kind: 'promise', route: PROMISE_ROUTE, ...promiseMessage(day) });
+  }
   return list;
 }
 
@@ -247,10 +255,10 @@ export function saveNotificationSettings(db: Db, patch: Partial<Settings>, now: 
 
 /* ---------- Telefon bildirimi metinleri ---------- */
 
-export type Channel = 'stock' | 'expiry' | 'dayend' | 'pos' | 'price' | 'backup';
+export type Channel = 'stock' | 'expiry' | 'dayend' | 'pos' | 'price' | 'backup' | 'credit';
 export interface PushMessage { title: string; body: string; route: string; channel: Channel }
 
-const CHANNELS: Record<NotificationKind, Channel> = { critical: 'stock', out: 'stock', expiry_soon: 'expiry', expiry_today: 'expiry', day_end: 'dayend', pos: 'pos', price: 'price', backup: 'backup' };
+const CHANNELS: Record<NotificationKind, Channel> = { critical: 'stock', out: 'stock', expiry_soon: 'expiry', expiry_today: 'expiry', day_end: 'dayend', pos: 'pos', price: 'price', backup: 'backup', promise: 'credit' };
 const nameList = (names: string[], max = 4) => (names.length > max ? `${names.slice(0, max).join(', ')} ve ${names.length - max} ürün daha` : names.join(', '));
 
 /** Aynı anda oluşan olayları tek bildirimde toplar; anında gönderilecek bir şey yoksa null. */
@@ -274,9 +282,10 @@ export function summarize(events: AppNotification[]): (PushMessage & { ids: numb
 /* ---------- Önceden planlanan bildirimler ---------- */
 
 export interface PlannedNotification extends PushMessage { /** Plan içinde sabit kimlik */ id: string; at: number }
-/** iOS en çok 64 bekleyen bildirim tutar; ikisinin toplamı bunun altında kalır. */
+/** iOS en çok 64 bekleyen bildirim tutar; hepsinin toplamı bunun altında kalır. */
 export const MAX_DIGESTS = 30;
 export const MAX_DAY_ENDS = 14;
+export const MAX_PROMISES = 15;
 
 /**
  * Bugünkü verilere göre ileri tarihli bildirimler. SKT ve POS günde tek özette toplanır.
@@ -344,6 +353,10 @@ export async function planNotifications(db: Db, now: number = Date.now()): Promi
       "SELECT title, body FROM notifications WHERE kind = 'backup' AND instr(dedupe_key, '~') = 0 AND read_at IS NULL AND cleared_at IS NULL ORDER BY id DESC");
     if (unread) backup(nextDay(now), unread.title, unread.body);
     else if (next) backup(nextDay(next.at), 'Yedek alma zamanı', next.text);
+  }
+  if (settings.notifyPromise) {
+    const due = (await getPromises(db)).map(({ day }) => ({ day, at: timeOn(addDays(day, 1), settings.notifyTime) })).filter((p) => p.at > now);
+    for (const { day, at } of due.slice(0, MAX_PROMISES)) plan.push({ id: `promise:${day}`, at, channel: 'credit', route: PROMISE_ROUTE, ...promiseMessage(day) });
   }
   return plan;
 }

@@ -9,6 +9,7 @@ import { formatDay, toDay } from '@/lib/dates';
 import { listDrafts, readDraft, removeDraft, type Draft, type DraftType } from '@/lib/drafts';
 import { formatMoney, formatQty, moneyToInput, parseMoney } from '@/lib/numbers';
 import { listBranches } from '@/services/branches';
+import { getCustomer } from '@/services/customers';
 import { getSavedDrafts } from '@/services/drafts';
 import { effectivePrice, type Product } from '@/services/products';
 import { getSettings } from '@/services/settings';
@@ -125,7 +126,9 @@ export async function resumeSale(db: Db, id: string): Promise<Resumed<SaleDraft>
   });
   notes.push(...atMost(prices));
   if (short.length) notes.push(`Stok sepetteki miktara yetmiyor: ${nameList(short)}.`);
-  return { id, scope, notes, content: { ...content, branchId: branch.branchId, moment, lines } };
+  const customer = content.customerId ? await getCustomer(db, content.customerId) : null;
+  if (content.customerId && !customer?.is_active) notes.push('Seçtiğiniz müşteri arşivlenmiş, yeniden seçin.');
+  return { id, scope, notes, content: { ...content, branchId: branch.branchId, moment, lines, customerId: customer?.is_active ? customer.id : null } };
 }
 
 export async function resumePurchase(db: Db, id: string): Promise<Resumed<PurchaseDraft> | null> {

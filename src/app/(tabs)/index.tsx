@@ -11,6 +11,7 @@ import { getStockByUnit, getTransferable, unitTotals } from '@/features/reports/
 import { formatDay, toDay } from '@/lib/dates';
 import { formatMoney, formatPercent, formatQty } from '@/lib/numbers';
 import { listExpiring, type ExpiringBatch, type ExpiryStatus } from '@/services/batches';
+import { getReceivables } from '@/services/customers';
 import { getBackupState } from '@/services/backupReminder';
 import { listBranches } from '@/services/branches';
 import { listProducts } from '@/services/products';
@@ -29,6 +30,7 @@ const ACTIONS: { label: string; icon: IconName; href: Href; tone?: Tone }[] = [
   { label: 'Stok girişi', icon: 'arrow-down-circle-outline', href: '/stock/adjust?type=manual_in', tone: 'success' },
   { label: 'Stok çıkışı', icon: 'arrow-up-circle-outline', href: '/stock/adjust?type=manual_out', tone: 'warning' },
   { label: 'Gün sonu', icon: 'moon-outline', href: '/day-end' },
+  { label: 'Veresiye defteri', icon: 'book-outline', href: '/customers' },
 ];
 const BUCKETS: { value: Bucket; label: string }[] = [{ value: 'day', label: 'Günlük' }, { value: 'week', label: 'Haftalık' }, { value: 'month', label: 'Aylık' }];
 const SPANS: Record<Bucket, string> = { day: 'Son 7 gün', week: 'Son 8 hafta', month: 'Son 12 ay' };
@@ -52,6 +54,7 @@ async function load(db: Db, bucket: Bucket, wholeBusiness: boolean) {
     multi: branches.length > 1, branchId,
     dashboard: await getDashboard(db, branchId),
     backup: (await getBackupState(db, settings)).alert,
+    receivables: await getReceivables(db),
     // Tükenme ve kritik uyarısı işletmenin toplam stokuna bakar.
     stockAlerts: await getStockReport(db),
     transferable: active?.kind === 'branch' ? await getTransferable(db, active.id) : [],
@@ -76,7 +79,7 @@ export default function HomeScreen() {
   }, [refresh]);
 
   if (!data) return <Screen topInset>{error ? <ErrorState message={error} onRetry={refresh} /> : <Loading />}</Screen>;
-  const { dashboard, today, stockAlerts, transferable, expired, expiresToday, expiresSoon } = data;
+  const { dashboard, today, stockAlerts, transferable, expired, expiresToday, expiresSoon, receivables } = data;
   const query = data.branchId ? `?branch=${data.branchId}` : '';
   const s = dashboard.today;
   const units = data.stockText.filter((u) => u.quantity > 0);
@@ -89,6 +92,7 @@ export default function HomeScreen() {
     ...(transferable.length ? [{ key: 'transfer', title: `${transferable.length} ürün bu şubede bitti`, subtitle: `Başka şubede var: ${extra(transferable.slice(0, 3).join(', '), transferable.length)}`, icon: 'swap-horizontal-outline' as const, tone: 'warning' as const, href: '/transfer/new' as Href }] : []),
     ...(dashboard.criticalCount ? [{ key: 'critical', title: `${dashboard.criticalCount} ürün kritik seviyede`, subtitle: extra(data.criticalNames, dashboard.criticalCount), icon: 'warning-outline' as const, tone: 'warning' as const, href: '/products?stock=critical' as Href }] : []),
     ...(data.backup ? [{ key: 'backup', title: data.backup.title, subtitle: data.backup.subtitle, icon: 'cloud-offline-outline' as const, tone: 'warning' as const, href: '/settings/backup' as Href }] : []),
+    ...(receivables.promisePassed ? [{ key: 'promise', title: `${receivables.promisePassed} ödeme sözünün günü geçti`, subtitle: 'Borcu süren müşterilere bakın', icon: 'book-outline' as const, tone: 'warning' as const, href: '/customers?filter=promise' as Href }] : []),
     ...(dashboard.unresolvedPos ? [{ key: 'pos', title: `${dashboard.unresolvedPos} POS kaydı çözülmedi`, subtitle: 'Eşleşmeyen kayıtları kontrol edin', icon: 'card-outline' as const, tone: 'warning' as const, href: '/pos' as Href }] : []),
   ];
 
@@ -138,12 +142,15 @@ export default function HomeScreen() {
             <StatCard label="SKT’si yaklaşan parti" value={formatQty((expiresToday.count + expiresSoon.count) * 1000)} icon="hourglass-outline" tone="warning" onPress={() => router.push(expiresSoon.count ? '/expiry?status=soon' : '/expiry?status=today')} />
           </>
         ) : null}
+        {receivables.debtors || receivables.creditors ? (
+          <StatCard label="Veresiye alacağı" value={formatMoney(receivables.debt)} icon="book-outline" hint={receivables.debtors ? `${receivables.debtors} müşteri` : `${receivables.creditors} müşteri alacaklı`} onPress={() => router.push('/customers')} />
+        ) : null}
         <StatCard label="Ürün çeşidi" value={formatQty(dashboard.productCount * 1000)} icon="pricetags-outline" onPress={() => router.push('/products')} />
         <StatCard label={units.length > 1 ? 'Toplam stok (birimler karışık)' : 'Toplam stok'} value={units.length > 1 ? formatQty(dashboard.stockQuantity) : unitTotals(units)}
           hint={[units.length > 1 && unitTotals(units), dashboard.passiveCount && `${dashboard.passiveCount} pasif ürün dahil`].filter(Boolean).join('\n') || undefined} icon="cube-outline" onPress={() => router.push('/stock')} />
       </StatGrid>
 
-      {dashboard.productCount > 0 ? (
+      {dashboard.productCount > 0 || receivables.promisePassed ? (
         <Section title="Uyarılar" action={alerts.length ? { label: 'Tümü', onPress: () => router.push('/alerts') } : undefined}>
           <Card style={styles.list}>
             {alerts.length ? alerts.map((a, i) => (
@@ -172,10 +179,13 @@ export default function HomeScreen() {
           <InfoRow label="Nakit" value={formatMoney(s.groups.cash)} />
           <InfoRow label="Kart" value={formatMoney(s.groups.card)} />
           <InfoRow label="Diğer ödemeler" value={formatMoney(s.groups.other)} />
+          {s.payments.credit ? <InfoRow label="Veresiye satış" value={formatMoney(s.payments.credit)} /> : null}
+          {s.collections?.receivedTotal ? <InfoRow label="Veresiye tahsilatı (ciroya dahil değil)" value={formatMoney(s.collections.receivedTotal)} /> : null}
+          {s.collections?.paidBackTotal ? <InfoRow label="Müşteriye geri verilen alacak" value={formatMoney(-s.collections.paidBackTotal)} /> : null}
           {s.returnTotal || s.cancelTotal ? <InfoRow label="İade ve iptal" value={formatMoney(-(s.returnTotal + s.cancelTotal))} /> : null}
           <InfoRow label="Tahmini brüt kâr" value={`${formatMoney(s.grossProfit)}${s.margin === null ? '' : ` (${formatPercent(s.margin)})`}`} />
         </Card>
-        <Txt variant="small">Ciro ve tahsilat, bugün yapılan iade ve iptaller düşülerek gösterilir. {data.method}</Txt>
+        <Txt variant="small">Ciro ve ödemeler, bugün yapılan iade ve iptaller düşülerek gösterilir. {data.method}</Txt>
       </Section>
     </Screen>
   );

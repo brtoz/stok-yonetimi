@@ -7,6 +7,7 @@ Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakat�
 - **Ürünler:** barkod tarama, alternatif barkodlar, fotoğraf, kategori ve grup, fiyat geçmişi
 - **Excel'den aktarım:** ürünleri Excel/CSV dosyasından toplu ekleme ve güncelleme, ürün listesini Excel'e alma
 - **Satış:** art arda barkod okutma, indirim, para üstü, bölünmüş ödeme, iptal ve iade, unutulan satışı gününe ekleme
+- **Veresiye defteri:** kâğıt defterden borç aktarma, müşteri bakiyesi ve hareketleri, kısmi veresiye satış, tahsilat, borçtan düşen iade, ödeme sözü ve sınır uyarısı, hazır WhatsApp/SMS metni, hesap özeti (PDF, Excel)
 - **Alış:** tedarikçi, fatura, kısmi ödeme ve borç takibi
 - **Stok:** giriş, çıkış, fire, sayım ve değiştirilemeyen hareket kaydı
 - **Raporlar:** gün sonu arşivi, satış, kâr, stok, alış ve iade; PDF, Excel ve CSV çıktısı
@@ -21,6 +22,14 @@ Market, bakkal ve büfeler için ürün, stok, alış, satış ve POS mutabakat�
 Google Drive yedeği için bir kez Google Cloud kurulumu gerekir: [docs/GOOGLE_DRIVE.md](docs/GOOGLE_DRIVE.md). Kurulum yapılmadan uygulamanın geri kalanı çalışır.
 
 Şubeler aynı telefondadır; birden çok telefon arasında eşitleme yoktur. Yedekler uygulama tarafından şifrelenmez.
+
+## Veresiye defterine başlama
+
+1. Diğer > Veresiye defteri > **Defterden aktar** ile müşterileri kâğıt defterde kalan borçlarıyla art arda ekleyin. Bu borç ciroya ve kasaya girmez.
+2. Yeni veresiyeyi satışın ödeme adımında **Veresiye** seçerek yazın.
+3. Gelen parayı müşteri sayfasındaki **Tahsilat al** ile girin. Yanlış kayıt silinmez, iptal edilir.
+
+Müşteri bilgileri telefonda ve sizin yedeklerinizde durur. Uygulama kendiliğinden mesaj göndermez; WhatsApp, SMS ve paylaşma düğmeleri hazır metni açar, göndermek size kalır.
 
 ## Ürünleri Excel'den aktarma
 

@@ -18,13 +18,13 @@ export default function ManualReportScreen() {
   const { busy, run } = useAction();
   const [type, setType] = useState<ReportType>('pos');
   const [day, setDay] = useState(params.day && isDay(params.day) && params.day <= toDay() ? params.day : toDay());
-  const [form, setForm] = useState({ total: '', cash: '', card: '', other: '', refund: '', count: '', notes: '' });
+  const [form, setForm] = useState({ total: '', cash: '', card: '', other: '', credit: '', refund: '', count: '', notes: '' });
   const [tried, setTried] = useState(false);
   const set = (key: keyof typeof form) => (text: string) => setForm((f) => ({ ...f, [key]: text }));
 
   const money = (text: string) => (text.trim() ? parseMoney(text) : undefined);
   const invalid = (text: string) => (money(text) === null ? 'Geçerli bir tutar girin' : null);
-  const split = [form.cash, form.card, form.other];
+  const split = [form.cash, form.card, form.other, form.credit];
   const splitSum = split.reduce((sum, text) => sum + (money(text) ?? 0), 0);
   const hasSplit = type === 'register' && split.some((text) => text.trim());
   // Yalnız dağılım yazıldıysa toplam ondan bulunur
@@ -44,7 +44,7 @@ export default function ManualReportScreen() {
     if (!valid || total === null) return;
     const id = await run((db) => saveManualReport(db, {
       branchId, day, type, total, refund: refund ?? 0, count: count ?? 0, notes: form.notes,
-      ...(hasSplit ? { cash: money(form.cash) ?? 0, card: money(form.card) ?? 0, other: money(form.other) ?? 0 } : {}),
+      ...(hasSplit ? { cash: money(form.cash) ?? 0, card: money(form.card) ?? 0, other: money(form.other) ?? 0, credit: money(form.credit) ?? 0 } : {}),
     }));
     if (id === undefined) return;
     toast('Rapor kaydedildi');
@@ -64,7 +64,8 @@ export default function ManualReportScreen() {
           <>
             <MoneyField label="Nakit" value={form.cash} onChangeText={set('cash')} error={invalid(form.cash)} />
             <MoneyField label="Kart" value={form.card} onChangeText={set('card')} error={invalid(form.card)} />
-            <MoneyField label="Diğer" value={form.other} onChangeText={set('other')} error={invalid(form.other)} hint="Dağılımı bilmiyorsanız üç alanı da boş bırakın" />
+            <MoneyField label="Diğer" value={form.other} onChangeText={set('other')} error={invalid(form.other)} />
+            <MoneyField label="Veresiye" value={form.credit} onChangeText={set('credit')} error={invalid(form.credit)} hint="Yalnızca raporda ayrı yazıyorsa. Dağılımı bilmiyorsanız dört alanı da boş bırakın" />
             {errors.split ? <Notice tone="danger" text={errors.split} /> : null}
           </>
         ) : null}

@@ -1,13 +1,15 @@
 import type { Db } from '@/db/types';
+import type { CustomerEntryKind } from '@/services/domain';
 import { getProduct, type Product } from '@/services/products';
 import { profitSql } from '@/services/reports';
 
-export type OperationKind = 'sale' | 'sale_cancel' | 'return' | 'purchase' | 'purchase_cancel' | 'stock' | 'count' | 'transfer';
+export type OperationKind = 'sale' | 'sale_cancel' | 'return' | 'purchase' | 'purchase_cancel' | 'stock' | 'count' | 'transfer' | CustomerEntryKind | `${CustomerEntryKind}_cancel`;
 export interface Operation {
   kind: OperationKind;
+  /** Veresiye kayıtlarında müşteri */
   ref_id: number;
   at: number;
-  /** Para (satış/alış) ya da işaretli miktar (stok); sayımda ürün sayısı */
+  /** Para (satış/alış; veresiyede kasaya giren artı, borca etkisi olan kayıtlarda borç değişimi) ya da işaretli miktar (stok); sayımda ürün sayısı */
   amount: number;
   detail: string | null;
   unit: string | null;
@@ -39,6 +41,12 @@ export const listRecentOperations = (db: Db, limit: number): Promise<Operation[]
        UNION ALL SELECT * FROM (SELECT 'transfer', t.id, t.created_at, (SELECT COUNT(*) FROM stock_transfer_items i WHERE i.transfer_id = t.id), t.note, NULL,
          (SELECT name FROM branches b WHERE b.id = t.from_branch_id) || ' → ' || (SELECT name FROM branches b WHERE b.id = t.to_branch_id)
          FROM stock_transfers t ORDER BY t.id DESC LIMIT ?1)
+       UNION ALL SELECT * FROM (SELECT e.kind, e.customer_id, e.created_at, CASE WHEN e.payment_method IS NULL THEN e.amount ELSE -e.amount END,
+         CASE WHEN e.day < date(e.created_at / 1000, 'unixepoch', 'localtime') THEN strftime('%d.%m.%Y', e.day) || ' günü için · ' ELSE '' END || (SELECT name FROM customers c WHERE c.id = e.customer_id), NULL,
+         (SELECT name FROM branches b WHERE b.id = e.branch_id) FROM customer_entries e ORDER BY e.id DESC LIMIT ?1)
+       UNION ALL SELECT * FROM (SELECT e.kind || '_cancel', e.customer_id, e.cancelled_at, CASE WHEN e.payment_method IS NULL THEN -e.amount ELSE e.amount END,
+         (SELECT name FROM customers c WHERE c.id = e.customer_id), NULL, (SELECT name FROM branches b WHERE b.id = e.branch_id)
+         FROM customer_entries e WHERE e.cancelled_at IS NOT NULL ORDER BY e.cancelled_at DESC LIMIT ?1)
      ) ORDER BY at DESC LIMIT ?1`,
     [limit],
   );

@@ -24,7 +24,9 @@ export interface Settings {
   notifyPos: boolean;
   notifyPrice: boolean;
   notifyBackup: boolean;
-  /** 'SS:DD' — SKT ve POS bildirimlerinin saati */
+  /** Veresiye müşterisinin ödeme sözü geçince */
+  notifyPromise: boolean;
+  /** 'SS:DD' — SKT, POS, yedek ve ödeme sözü bildirimlerinin saati */
   notifyTime: string;
   /** 'SS:DD' — gün sonu hatırlatması */
   dayEndTime: string;
@@ -76,6 +78,7 @@ export const DEFAULT_SETTINGS: Settings = {
   notifyPos: true,
   notifyPrice: false,
   notifyBackup: true,
+  notifyPromise: true,
   notifyTime: '09:00',
   dayEndTime: '21:00',
   driveAuto: false,

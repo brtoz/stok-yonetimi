@@ -179,7 +179,7 @@ describe('günün mutabakatı', () => {
     await sell('11:00', ['cash', 400], ['credit_card', 600]);
     await load([row(600, '11:03')]);
     const d = await detail();
-    expect(d.app).toEqual({ cash: 0, card: 600, other: 0, total: 600 });
+    expect(d.app).toEqual({ cash: 0, card: 600, other: 0, credit: 0, total: 600 });
     expect(d.difference).toBe(0);
     expect(d.counts).toMatchObject({ matched: 1, missing_in_pos: 0, unresolved: 0 });
     await dayEndAgrees();

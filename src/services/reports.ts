@@ -1,7 +1,7 @@
 import type { Db } from '@/db/types';
 import { addDays, fromDay, monthName, startOfWeek, toDay, type Day, type DayRange } from '@/lib/dates';
 
-import { methodGroup, PAYMENT_METHODS, type MethodGroup, type PaymentMethod } from './domain';
+import { methodGroup, PAYMENT_METHODS, type MethodGroup, type PaymentMethod, type SalePaymentMethod } from './domain';
 import { getSettings, type Settings } from './settings';
 
 /*
@@ -38,9 +38,42 @@ export interface SalesSummary {
   grossProfit: number;
   margin: number | null;
   purchaseTotal: number;
-  /** Net tahsilat (iade ve iptal düşülmüş) */
-  payments: Record<PaymentMethod, number>;
+  /** Satış ödemeleri (iade ve iptal düşülmüş); toplamı ciroya eşittir. `credit` yalnızca veresiye varsa bulunur. */
+  payments: Record<PaymentMethod, number> & { credit?: number };
+  /** Satışlardan gelen para; veresiye ve tahsilat içinde değildir. */
   groups: Record<MethodGroup, number>;
+  /** Veresiye tahsilatı ve müşteriye geri verilen para; ciroya girmez. Hareket yoksa ve eski arşivlerde bulunmaz. */
+  collections?: Collections;
+}
+export interface Collections {
+  /** İptaller düşülmüş tahsilat */
+  received: Record<PaymentMethod, number>;
+  /** İptaller düşülmüş para iadesi (artı tutar) */
+  paidBack: Record<PaymentMethod, number>;
+  receivedTotal: number;
+  paidBackTotal: number;
+}
+/** Kasaya ve POS'a yansıması gereken para: satışlar + tahsilat − para iadesi. `credit`: aynı aralığın net veresiye satışı. */
+export interface TillGroups extends Record<MethodGroup, number> { credit?: number }
+export function tillGroups({ groups, payments, collections }: Pick<SalesSummary, 'groups' | 'payments' | 'collections'>): TillGroups {
+  const till: TillGroups = { ...groups, ...(payments.credit ? { credit: payments.credit } : {}) };
+  if (collections) for (const m of PAYMENT_METHODS) till[methodGroup(m)] += collections.received[m] - collections.paidBack[m];
+  return till;
+}
+
+const noMoney = () => Object.fromEntries(PAYMENT_METHODS.map((m) => [m, 0])) as Record<PaymentMethod, number>;
+export async function getCollections(db: Db, range: Scope): Promise<Collections> {
+  const rows = await db.all<{ payment_method: PaymentMethod; received: number; paid_back: number }>(
+    `SELECT payment_method, COALESCE(SUM(CASE WHEN kind LIKE 'collection%' THEN amount END),0) AS received, COALESCE(-SUM(CASE WHEN kind LIKE 'payback%' THEN amount END),0) AS paid_back
+       FROM till_facts WHERE customer_id IS NOT NULL AND day BETWEEN ? AND ? AND ${inBranch('branch_id')} GROUP BY payment_method`, scopeParams(range));
+  const result: Collections = { received: noMoney(), paidBack: noMoney(), receivedTotal: 0, paidBackTotal: 0 };
+  for (const row of rows) {
+    result.received[row.payment_method] = row.received;
+    result.paidBack[row.payment_method] = row.paid_back;
+    result.receivedTotal += row.received;
+    result.paidBackTotal += row.paid_back;
+  }
+  return result;
 }
 
 export async function getSalesSummary(db: Db, range: Scope): Promise<SalesSummary> {
@@ -50,19 +83,21 @@ export async function getSalesSummary(db: Db, range: Scope): Promise<SalesSummar
     `SELECT f.kind, COUNT(DISTINCT f.ref_id) AS refs, SUM(f.revenue) AS revenue, SUM(f.quantity) AS quantity,
             SUM(f.discount) AS discount, SUM(f.cost) AS cost, SUM(${profit}) AS profit
        FROM sale_facts f WHERE f.day BETWEEN ? AND ? AND ${inBranch('f.branch_id')} GROUP BY f.kind`, params);
-  const methods = await db.all<{ payment_method: PaymentMethod; amount: number }>(
+  const methods = await db.all<{ payment_method: SalePaymentMethod; amount: number }>(
     `SELECT payment_method, SUM(amount) AS amount FROM payment_facts WHERE day BETWEEN ? AND ? AND ${inBranch('branch_id')} GROUP BY payment_method`, params);
   const purchases = await db.get<{ total: number }>(
     `SELECT COALESCE(SUM(total_amount),0) AS total FROM purchases WHERE status = 'completed' AND purchase_day BETWEEN ? AND ? AND ${inBranch('branch_id')}`, params);
 
   const of = (kind: string) => kinds.find((k) => k.kind === kind);
   const sum = (key: 'revenue' | 'quantity' | 'discount' | 'cost' | 'profit') => kinds.reduce((t, k) => t + k[key], 0);
-  const payments = Object.fromEntries(PAYMENT_METHODS.map((m) => [m, 0])) as Record<PaymentMethod, number>;
+  const payments: SalesSummary['payments'] = noMoney();
   const groups: Record<MethodGroup, number> = { cash: 0, card: 0, other: 0 };
   for (const row of methods) {
+    if (row.payment_method === 'credit' && !row.amount) continue;
     payments[row.payment_method] = row.amount;
-    groups[methodGroup(row.payment_method)] += row.amount;
+    if (row.payment_method !== 'credit') groups[methodGroup(row.payment_method)] += row.amount;
   }
+  const collections = await getCollections(db, range);
   const netSales = sum('revenue');
   const grossProfit = sum('profit');
   return {
@@ -81,6 +116,7 @@ export async function getSalesSummary(db: Db, range: Scope): Promise<SalesSummar
     purchaseTotal: purchases!.total,
     payments,
     groups,
+    ...(PAYMENT_METHODS.some((m) => collections.received[m] || collections.paidBack[m]) ? { collections } : {}),
   };
 }
 

@@ -11,7 +11,7 @@ import { confirm, toast, Txt } from '@/ui';
 
 export const formatSize = (bytes: number) => bytes < 1_048_576 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1_048_576).toFixed(1).replace('.', ',')} MB`;
 
-const describe = (d: DataSummary) => `${d.products} ürün, ${d.sales} satış${d.lastSaleAt ? `\nSon satış: ${formatDateTime(d.lastSaleAt)}` : ''}${d.lastRecordAt ? `\nSon kayıt: ${formatDateTime(d.lastRecordAt)}` : ''}`;
+const describe = (d: DataSummary) => `${d.products} ürün, ${d.sales} satış${d.customers ? `, ${d.customers} müşteri` : ''}${d.lastSaleAt ? `\nSon satış: ${formatDateTime(d.lastSaleAt)}` : ''}${d.lastRecordAt ? `\nSon kayıt: ${formatDateTime(d.lastRecordAt)}` : ''}`;
 
 /** Yedekteki ve telefondaki kayıtları yan yana anlatır; telefonda daha yeni kayıt varsa açıkça söyler. */
 export function comparison({ createdAt, summary, live }: Pick<OpenedBackup, 'createdAt' | 'summary' | 'live'>, undo?: boolean): string {

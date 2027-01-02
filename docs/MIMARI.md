@@ -27,7 +27,7 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 - **Geriye dönük satış** (`createSale({ at })`) gün ve saat olarak yapıldığı ana, `created_at` ve stok hareketi olarak kayıt anına yazılır; geçmiş stok hareketleri araya kayıt almaz. Maliyet kayıt anındakidir. Arşivlenmiş gün sonu değişmez, yeni revizyon alınır.
 - **İptal ve iade ters kayıttır.** Asıl satış değişmez; etkisi, yapıldığı güne eksi olarak yazılır. Böylece kapanmış bir günün raporu sonradan değişmez.
 - **Tekrar satılamayan iade** stoğa dönmez; maliyeti zarar olarak kârdan düşer.
-- **Raporlar** yalnızca `sale_facts` ve `payment_facts` görünümlerinden hesaplanır.
+- **Raporlar** `sale_facts` ve `payment_facts`, kasa ve POS karşılaştırması `till_facts`, müşteri bakiyesi `customer_facts` görünümünden hesaplanır.
 - **Gün sonu** arşivdir: o anki rakamların kopyasını saklar, aynı gün tekrar alınırsa yeni revizyon açılır.
 - **Parti tüketim sırası:** önce SKT'si yakın olan (tarihi geçmiş parti dahil), tarihsizlerde ilk giren. Geri gelen mal kendi SKT ve parti numarasıyla döner. Hangi çıkışın hangi partiden karşılandığı `movement_batches` tablosundadır.
 - **Alış satırının toplamı** faturadaki tutardır; birim fiyat ondan kuruşa yuvarlanabilir. Bedelsiz satır ortalama maliyeti düşürür, alış fiyatını değiştirmez. Alış iptalinde fiyat, geçerli son ücretli alışa ya da daha sonra elle girilen fiyata döner. İptalden sonra hesaplanan ortalama, eldeki partilerin hiçbirinde olmayan bir maliyete çıkarsa partilerin kendi maliyeti kullanılır.
@@ -38,7 +38,23 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 - **Kasa raporu kartı da kapsar.** Aynı gün kart (POS) raporu da varsa kart tutarı toplamda bir kez sayılır.
 - **Şube:** `products.stock_quantity` işletme toplamı, `product_stock` şube stokudur. Hareket, satış, alış, sayım ve POS raporu bir şubeye aittir; verilmezse etkin şube kullanılır. Maliyet ve minimum stok işletme genelindedir. Şube silinmez, pasife alınır; pasif şubeye hareket yazılamaz.
 - **Transfer** malı maliyeti, SKT'si ve parti numarasıyla taşır; toplam stoku, ortalama maliyeti ve kârı değiştirmez.
-- **Şema değişikliği** yeni bir sürüm olarak eklenir (`MIGRATIONS`). Yayımlanmış bir sürümün SQL'i değiştirilmez; eski yedekler geri yüklenirken yükseltilir.
+- **Şema değişikliği** yeni bir sürüm olarak eklenir (`MIGRATIONS`). Yayımlanmış bir sürümün SQL'i değiştirilmez; eski yedekler geri yüklenirken yükseltilir. Yükseltme yabancı anahtarlar açıkken çalışır: başka tablonun bağlı olduğu bir tablo yeniden kurulmaz (eskisi kaldırılırken bağlı satırlar da silinir), yalnızca sütun eklenir.
+
+## Veresiye defteri
+
+- **Veresiye satış ayrı bir kayıt değildir:** satışın `credit` yöntemli, en çok bir tane olabilen ödeme satırıdır ve müşteri ister. Ciro, maliyet, kâr ve stok satış gününde öbür satışlarla aynı hesaplanır. `credit` para değildir; `PAYMENT_METHODS` içinde yoktur, alışta, tahsilatta ve para iadesinde kullanılamaz.
+- **Öbür kayıtlar `customer_entries` tablosundadır:** tahsilat, kâğıt defterden devir, düzeltme (borç silme; neden zorunlu) ve alacaklı müşteriye para iadesi. Değiştirilemez ve silinemez (tetikleyici); iptali, iptal edildiği güne ters kayıttır. `src/services/customers.ts` yazar.
+- **Bakiye saklanmaz.** Tek kaynağı `customer_facts`'tir; artı borç, eksi alacaktır. İşletme genelinde tektir, kayıtlar şube taşır. Borcun yaşı da hesaplanır: ödenen para en eski borcu önce kapatır, bir satışın iadesi kendi satışından düşer.
+- **Tahsilat ciro değildir.** Satış, kâr ve ürün raporlarını değiştirmez; özetin `collections` alanında ayrı durur. Satış ödemelerinin toplamı (veresiye dahil) her zaman ciroya eşittir.
+- **Kasadaki nakit** = nakit satış + nakit tahsilat − nakit iade ve iptal − müşteriye geri verilen nakit (`DayEndData.cash`). Yeni alanlar eski arşivlerde yoktur; okurken isteğe bağlıdır.
+- **POS karşılaştırmasında** kartla tahsilat ve kartla para iadesi uygulama tutarına dahildir, satış gibi eşleşir. Karşılığı olmayan POS satırı `pos/collect` ekranından tahsilat olarak yazılabilir; kayıt ve eşleşme tek işlemdedir (`collectForRecord`).
+- **Veresiye alacak raporu** rapor anındaki durumdur; dönem ve şube süzgeci yoktur. Borcun yaşı (`getDebtAges`) ödemeler en eski borçtan düşülerek bulunur.
+- **Kasa raporunda veresiye:** ödeme tipi "veresiye" ya da "açık hesap" olan satırlar raporda ayrı toplanır (`pos_reports.credit_amount`). Yanında para yöntemi ya da "tahsilat" yazan satır ("Açık hesap nakit") borç değil, kasaya giren para sayılır. Rapor bunları listeliyorsa iki tarafın veresiyesi karşılaştırılır. Listelemiyorsa uygulamadaki veresiye farka katılmaz, satışlar "POS'ta yok" sayılmaz ve dışarıda kalan tutar ekranda yazılır (`creditLeftOut`). Veresiyenin yöntemi belirsiz bir toplamın içinde olduğu raporda fark görünür; bu not nedenini gösterir. Veresiye defterinden önce yüklenen raporlarda bu satırlar "Diğer" içinde kalır.
+- **İade** önce borçtan düşer: en çok satışın henüz iade edilmemiş veresiyesi kadar. Kalanı seçilen yöntemle geri verilir. Sınırları `getReturnSplit` hesaplar; ekran ve kayıt aynı hesabı kullanır.
+- **Arşivleme ve kişisel bilgileri silme** yalnızca bakiye sıfırken yapılır. Arşivdeki müşterinin eski satışı iptal edilip bakiyesi oluşursa müşteri listeye döner. Kişisel bilgileri silinmişse bakiyesi kapanınca kendiliğinden arşive geçer.
+- **Müşteri seçici** tezgâhta müşterinin önünde açılır; listede kimsenin borcu yazmaz ve sıra borca göre değildir. Borç yalnızca seçilen müşteride görünür.
+- **Ödeme sözü bildirimi** ad ve tutar içermez; kilit ekranında görünebilir.
+- **Ekranlar** `src/app/customer/`, ortak parçalar `src/features/customers/` içindedir. Hesap özeti (`statement.ts`) müşteriye verildiği için notları, düzeltme ve iptal nedenlerini, telefonu yazmaz; yeni alan eklerken test bunu denetler. Mesajlar `contact.ts` ile telefonun kendi uygulamasında açılır; `wa.me` yerine `whatsapp://` kullanılır, çünkü WhatsApp yoksa adres numarayı ve metni tarayıcıya taşır.
 
 ## Excel'den ürün aktarımı
 
@@ -54,7 +70,7 @@ tests         node:sqlite üzerinde gerçek şemayla çalışan testler
 ## Arka plan ve bildirimler
 
 - Bildirimler yereldir, sunucu yoktur. Olaylar `notifications` tablosuna `dedupe_key` ile bir kez yazılır; durum düzelip tekrar bozulursa yeniden bildirilir.
-- SKT, POS ve gün sonu bildirimleri önceden zamanlanır; Android'in arka plan görevini ne zaman çalıştıracağı belli olmadığı için ona dayanmaz.
+- SKT, POS, ödeme sözü ve gün sonu bildirimleri önceden zamanlanır; Android'in arka plan görevini ne zaman çalıştıracağı belli olmadığı için ona dayanmaz.
 - Arka plan görevi `index.js` içinde yüklenir. Ekran çizilmeden başlatıldığında da tanımlı olması için bu satır kaldırılmamalıdır.
 
 ## Google Drive

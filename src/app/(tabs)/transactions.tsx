@@ -14,6 +14,7 @@ const ACTIONS: { label: string; icon: IconName; tone: Tone; href: Href }[] = [
   { label: 'Stok çıkışı', icon: 'arrow-up-circle-outline', tone: 'warning', href: '/stock/adjust?type=manual_out' },
   { label: 'Stok sayımı', icon: 'clipboard-outline', tone: 'primary', href: '/stock/count' },
   { label: 'İade al', icon: 'return-down-back-outline', tone: 'danger', href: '/sale?mode=return' },
+  { label: 'Veresiye defteri', icon: 'book-outline', tone: 'primary', href: '/customers' },
 ];
 const HISTORY: { label: string; icon: IconName; href: Href }[] = [
   { label: 'Satış geçmişi', icon: 'receipt-outline', href: '/sale' },
@@ -23,6 +24,7 @@ const HISTORY: { label: string; icon: IconName; href: Href }[] = [
 ];
 const TRANSFER_ACTION: (typeof ACTIONS)[number] = { label: 'Şubeler arası transfer', icon: 'swap-horizontal-outline', tone: 'primary', href: '/transfer/new' };
 const TRANSFER_HISTORY: (typeof HISTORY)[number] = { label: 'Transferler', icon: 'swap-horizontal-outline', href: '/transfer' };
+const toCustomer = (id: number): Href => `/customer/${id}`;
 const KINDS: Record<OperationKind, { label: string; icon: IconName; tone: Tone; href: (id: number) => Href }> = {
   sale: { label: 'Satış', icon: 'cart-outline', tone: 'primary', href: (id) => `/sale/${id}` },
   sale_cancel: { label: 'Satış iptali', icon: 'close-circle-outline', tone: 'danger', href: (id) => `/sale/${id}` },
@@ -32,6 +34,14 @@ const KINDS: Record<OperationKind, { label: string; icon: IconName; tone: Tone; 
   stock: { label: 'Stok düzeltme', icon: 'swap-vertical-outline', tone: 'neutral', href: (id) => `/stock/movements?productId=${id}` },
   count: { label: 'Stok sayımı', icon: 'clipboard-outline', tone: 'neutral', href: (id) => `/stock/counts/${id}` },
   transfer: { label: 'Transfer', icon: 'swap-horizontal-outline', tone: 'primary', href: (id) => `/transfer/${id}` },
+  collection: { label: 'Veresiye tahsilatı', icon: 'cash-outline', tone: 'success', href: toCustomer },
+  collection_cancel: { label: 'Tahsilat iptali', icon: 'close-circle-outline', tone: 'danger', href: toCustomer },
+  opening: { label: 'Defterden devreden borç', icon: 'book-outline', tone: 'neutral', href: toCustomer },
+  opening_cancel: { label: 'Devir iptali', icon: 'close-circle-outline', tone: 'danger', href: toCustomer },
+  correction: { label: 'Borç düzeltme', icon: 'create-outline', tone: 'neutral', href: toCustomer },
+  correction_cancel: { label: 'Borç düzeltme iptali', icon: 'close-circle-outline', tone: 'danger', href: toCustomer },
+  payback: { label: 'Müşteriye para iadesi', icon: 'arrow-undo-outline', tone: 'warning', href: toCustomer },
+  payback_cancel: { label: 'Para iadesi iptali', icon: 'close-circle-outline', tone: 'danger', href: toCustomer },
 };
 const valueOf = (o: Operation) =>
   o.kind === 'count' || o.kind === 'transfer' ? `${o.amount} ürün` : o.kind === 'stock' ? `${o.amount > 0 ? '+' : ''}${formatQty(o.amount, o.unit ?? undefined)}` : formatMoney(o.amount);

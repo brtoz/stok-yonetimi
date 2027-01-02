@@ -3,7 +3,7 @@ import { dayBounds, isDay, timeZoneLabel, toDay, type Day } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { blankToNull } from '@/lib/text';
 
-import { getCategorySales, getProductSales, getSalesSummary, inBranch, scopeParams, type CategorySalesRow, type ProductSalesRow, type SalesSummary, type Scope } from './reports';
+import { getCategorySales, getProductSales, getSalesSummary, inBranch, scopeParams, tillGroups, type CategorySalesRow, type ProductSalesRow, type SalesSummary, type Scope, type TillGroups } from './reports';
 import { getSettings, methodNote } from './settings';
 
 export interface PosTotals {
@@ -15,8 +15,21 @@ export interface PosTotals {
   card: number;
   other: number;
   refund: number;
+  /** Kasa raporunun veresiye satırları; `total` içindedir, `other` içinde değildir. Yalnızca raporda varsa bulunur. */
+  credit?: number;
 }
-export interface PosBranch { branchId: number; branchName: string; pos: PosTotals; groups: SalesSummary['groups']; difference: number }
+/** `groups`: uygulamadaki kasa hareketi; satışların yanında tahsilat ve para iadesi de içindedir. */
+export interface PosBranch { branchId: number; branchName: string; pos: PosTotals; groups: TillGroups; difference: number }
+/** Kasada bulunması gereken nakit ve nereden geldiği; çıkışlar da artı tutardır. */
+export interface CashTill {
+  sales: number;
+  collected: number;
+  /** Nakit iade ve iptaller */
+  refunds: number;
+  paidBack: number;
+  /** sales + collected − refunds − paidBack */
+  expected: number;
+}
 export interface DayEndData {
   day: Day;
   /** null: bütün şubeler. Şube desteğinden önceki arşivlerde bu alanlar yoktur. */
@@ -36,6 +49,8 @@ export interface DayEndData {
   pos: PosTotals | null;
   /** POS − uygulama; yalnızca kapsanan ödeme grupları karşılaştırılır. Rapor yoksa null. */
   posDifference: number | null;
+  /** Veresiye defterinden önceki arşivlerde yoktur. */
+  cash?: CashTill;
 }
 export interface DayClosing {
   id: number;
@@ -51,7 +66,7 @@ export interface DayClosing {
   data: DayEndData;
 }
 
-type TypeTotals = Omit<PosTotals, 'coversAll'> & { day: Day; branch_id: number; report_type: 'pos' | 'register' };
+type TypeTotals = Omit<PosTotals, 'coversAll' | 'credit'> & { credit: number } & { day: Day; branch_id: number; report_type: 'pos' | 'register' };
 
 /**
  * Kasa raporu kartlı satışları da içerir. Aynı günün kart raporu ona eklenmez;
@@ -65,19 +80,20 @@ function combine(rows: TypeTotals[]): PosTotals | null {
   const card = register.card === 0 ? cards.card : Math.max(register.card, cards.card);
   const extra = card - register.card;
   // Yöntemi belirsiz kasa tutarı kartları zaten içeriyor olabilir.
-  const unknown = register.total - register.cash - register.card - register.other;
+  const unknown = register.total - register.cash - register.card - register.other - register.credit;
   return {
     reportCount: register.reportCount + cards.reportCount, coversAll: true, cash: register.cash, card, other: register.other,
     total: register.total + (unknown > 0 ? Math.max(0, extra - unknown) : extra), refund: Math.max(register.refund, cards.refund),
+    ...(register.credit ? { credit: register.credit } : {}),
   };
 }
-const pick = ({ reportCount, total, cash, card, other, refund }: TypeTotals) => ({ reportCount, total, cash, card, other, refund });
+const pick = ({ reportCount, total, cash, card, other, refund, credit }: TypeTotals) => ({ reportCount, total, cash, card, other, refund, ...(credit ? { credit } : {}) });
 
 /** Raporu olan gün ve şubelerin POS/kasa toplamları. Kart/kasa birleştirmesi şube içinde yapılır. */
 export async function getPosBranchTotals(db: Db, scope: Scope): Promise<{ day: Day; branchId: number; pos: PosTotals }[]> {
   const rows = await db.all<TypeTotals>(
     `SELECT report_day AS day, branch_id, report_type, COUNT(*) AS reportCount, SUM(total_amount) AS total, SUM(cash_amount) AS cash,
-            SUM(card_amount) AS card, SUM(other_amount) AS other, SUM(refund_amount) AS refund
+            SUM(card_amount) AS card, SUM(other_amount) AS other, SUM(refund_amount) AS refund, SUM(credit_amount) AS credit
        FROM pos_reports WHERE report_day BETWEEN ? AND ? AND ${inBranch('branch_id')} GROUP BY report_day, branch_id, report_type
       ORDER BY report_day, branch_id`, scopeParams(scope));
   const groups = new Map<string, TypeTotals[]>();
@@ -90,8 +106,22 @@ export async function getPosBranchTotals(db: Db, scope: Scope): Promise<{ day: D
 export const getPosTotals = async (db: Db, day: Day, branchId: number): Promise<PosTotals | null> =>
   (await getPosBranchTotals(db, { from: day, to: day, branchId }))[0]?.pos ?? null;
 
-export const posDifference = (pos: PosTotals, summary: Pick<SalesSummary, 'groups'>): number =>
-  pos.coversAll ? pos.total - (summary.groups.cash + summary.groups.card + summary.groups.other) : pos.card - summary.groups.card;
+/**
+ * Veresiye satış para değildir. Kasa raporu veresiyeyi ayrıca listeliyorsa iki taraf karşılaştırılır; listelemiyorsa
+ * uygulamadaki veresiye farka katılmaz ve `creditLeftOut` ile ekranda ayrıca söylenir.
+ */
+export const comparesCredit = (pos: PosTotals): boolean => pos.coversAll && !!pos.credit;
+export const creditLeftOut = (pos: PosTotals, app: TillGroups): number => (pos.coversAll && !pos.credit ? app.credit ?? 0 : 0);
+export const posDifference = (pos: PosTotals, app: TillGroups): number =>
+  pos.coversAll ? pos.total - (app.cash + app.card + app.other + (comparesCredit(pos) ? app.credit ?? 0 : 0)) : pos.card - app.card;
+
+export async function getCashTill(db: Db, scope: Scope): Promise<CashTill> {
+  const till = (await db.get<Omit<CashTill, 'expected'>>(
+    `SELECT COALESCE(SUM(CASE WHEN kind = 'sale' THEN amount END),0) AS sales, COALESCE(SUM(CASE WHEN kind LIKE 'collection%' THEN amount END),0) AS collected,
+            COALESCE(-SUM(CASE WHEN kind IN ('cancel','return') THEN amount END),0) AS refunds, COALESCE(-SUM(CASE WHEN kind LIKE 'payback%' THEN amount END),0) AS paidBack
+       FROM till_facts WHERE payment_method = 'cash' AND day BETWEEN ? AND ? AND ${inBranch('branch_id')}`, scopeParams(scope)))!;
+  return { ...till, expected: till.sales + till.collected - till.refunds - till.paidBack };
+}
 
 /**
  * Günün POS toplamı ve farkı. Birden fazla şubede her şube kendi satışıyla
@@ -104,9 +134,10 @@ export async function getPosComparison(db: Db, day: Day, branchId?: number): Pro
   const branches: PosBranch[] = [];
   const pos: PosTotals = { reportCount: 0, coversAll: parts.every((p) => p.pos.coversAll), total: 0, cash: 0, card: 0, other: 0, refund: 0 };
   for (const part of parts) {
-    const { groups } = await getSalesSummary(db, { from: day, to: day, branchId: part.branchId });
-    branches.push({ branchId: part.branchId, branchName: names.get(part.branchId) ?? '', pos: part.pos, groups, difference: posDifference(part.pos, { groups }) });
+    const groups = tillGroups(await getSalesSummary(db, { from: day, to: day, branchId: part.branchId }));
+    branches.push({ branchId: part.branchId, branchName: names.get(part.branchId) ?? '', pos: part.pos, groups, difference: posDifference(part.pos, groups) });
     for (const key of ['reportCount', 'total', 'cash', 'card', 'other', 'refund'] as const) pos[key] += part.pos[key];
+    if (part.pos.credit) pos.credit = (pos.credit ?? 0) + part.pos.credit;
   }
   return { pos, difference: branches.reduce((t, b) => t + b.difference, 0), branches };
 }
@@ -133,6 +164,7 @@ export async function buildDayEnd(db: Db, day: Day, branchId?: number): Promise<
     posDifference: comparison?.difference ?? null,
     posBranchIds: comparison?.branches.map((b) => b.branchId) ?? [],
     posBranches: comparison?.branches ?? [],
+    cash: await getCashTill(db, range),
   };
 }
 

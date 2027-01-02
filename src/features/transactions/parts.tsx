@@ -65,8 +65,8 @@ export function Expander({ title, value, children, initiallyOpen = false }: { ti
   );
 }
 
-export function ResultView({ title, amount, highlight, notice, message, again, view, extra }: {
-  title: string; amount: number; highlight?: { label: string; value: string }; /** Gözden kaçmaması gereken bilgi */ notice?: string; message?: string;
+export function ResultView({ title, amount, highlight, notice, message, details, again, view, extra }: {
+  title: string; amount: number; highlight?: { label: string; value: string }; /** Gözden kaçmaması gereken bilgi */ notice?: string; message?: string; details?: ReactNode;
   again: { label: string; icon?: IconName; onPress: () => void }; view: { label: string; onPress: () => void }; extra?: { label: string; onPress: () => void };
 }) {
   return (
@@ -83,6 +83,7 @@ export function ResultView({ title, amount, highlight, notice, message, again, v
       {highlight ? <View style={styles.highlight}><Txt color={colors.primary}>{highlight.label}</Txt><Txt style={styles.highlightValue}>{highlight.value}</Txt></View> : null}
       {notice ? <View style={styles.resultNotice}><Notice tone="warning" icon="calendar-outline" text={notice} /></View> : null}
       {message ? <Txt color={colors.textMuted} style={{ textAlign: 'center' }}>{message}</Txt> : null}
+      {details ? <View style={styles.resultNotice}>{details}</View> : null}
     </Screen>
   );
 }

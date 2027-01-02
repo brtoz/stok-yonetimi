@@ -3,7 +3,7 @@ import { parseMoney } from '@/lib/numbers';
 import { cellText, columnCount, detectDateOrder, parseDate, parseTime } from '@/lib/tableFile';
 import { searchKey } from '@/lib/text';
 import type { Cell, Table } from '@/lib/xlsxRead';
-import type { MethodGroup } from '@/services/domain';
+import { isCreditText, type MethodGroup } from '@/services/domain';
 
 export { cellText, decodeText, formatMinutes, parseCsv, parseDate, parseTime, readTables } from '@/lib/tableFile';
 
@@ -94,7 +94,8 @@ export function parseAmount(cell: Cell | undefined): number | null {
 
 /** Kart/nakit/diğer; tanınmayan metin için null (yöntemi belirsiz). */
 export function parseMethod(text: string): MethodGroup | null {
-  const key = searchKey(text);
+  // "Veresiye tahsilatı nakit" veresiye değil, kasaya giren paradır
+  const key = isCreditText(text) ? searchKey(text) : searchKey(text).replace('veresiye', '');
   if (/havale|\beft\b|\bfast\b|transfer|\bcek\b|yemek|sodexo|pluxee|multinet|edenred|ticket|setcard|metropol|\bqr\b|karekod|veresiye|hediye|puan/.test(key)) return 'other';
   if (/nakit|\bcash\b/.test(key)) return 'cash';
   if (/kart|\bcard\b|kredi|credit|debit|visa|master|troy|amex|maestro|\bpos\b|temassiz|contactless|^banka$/.test(key)) return 'card';
@@ -159,7 +160,7 @@ export function parseRows(table: Table, { header, mapping }: Layout, options: { 
 
     const rawMethod = textAt(cells, 'method') || null;
     const group = rawMethod ? parseMethod(rawMethod) : null;
-    if (options.type === 'pos' && group && group !== 'card') { skip('excluded', 'Kart dışı ödeme (kart raporu seçili)'); continue; }
+    if (options.type === 'pos' && ((group && group !== 'card') || isCreditText(rawMethod))) { skip('excluded', 'Kart dışı ödeme (kart raporu seçili)'); continue; }
 
     const flagged = flag && /^(evet|e|x|1|yes|y|true|var)$/.test(searchKey(textAt(cells, 'kind')));
     if (flagged && flag !== 'iade') { skip('excluded', 'Dosyada iptal edilmiş'); continue; }
@@ -177,7 +178,7 @@ export function parseRows(table: Table, { header, mapping }: Layout, options: { 
 
 /** Dosyada kart dışı ödeme varsa kasa raporudur. */
 export const guessType = (table: Table, layout: Layout): ReportType =>
-  parseRows(table, layout, { type: 'register', fallbackDay: '2000-01-01' }).rows.some((r) => r.group === 'cash' || r.group === 'other') ? 'register' : 'pos';
+  parseRows(table, layout, { type: 'register', fallbackDay: '2000-01-01' }).rows.some((r) => r.group === 'cash' || r.group === 'other' || isCreditText(r.rawMethod)) ? 'register' : 'pos';
 
 export const normalizeNumber = (text: string | null | undefined): string =>
   (text ?? '').toLocaleUpperCase('en-US').replace(/[^A-Z0-9]/g, '').replace(/^0+/, '');
@@ -186,7 +187,9 @@ export const normalizeNumber = (text: string | null | undefined): string =>
 export function withFingerprints<T extends PosRow>(rows: T[]): (T & { base: string; occurrence: number })[] {
   const seen = new Map<string, number>();
   return rows.map((row) => {
-    const base = [row.day, row.minutes ?? '', normalizeNumber(row.number), row.amount, row.group ?? ''].join('|');
+    // Önceki sürüm "veresiye" geçen her satırı 'other' sayıyordu; aynı dosya yeniden gelince mükerrer olduğu anlaşılsın.
+    const group = searchKey(row.rawMethod ?? '').includes('veresiye') ? 'other' : row.group ?? '';
+    const base = [row.day, row.minutes ?? '', normalizeNumber(row.number), row.amount, group].join('|');
     const occurrence = (seen.get(base) ?? 0) + 1;
     seen.set(base, occurrence);
     return { ...row, base, occurrence };

@@ -33,6 +33,7 @@ const SECTIONS: { title: string; items: { title: string; subtitle: string; icon:
   },
   {
     title: 'Kasa', items: [
+      { title: 'Veresiye defteri', subtitle: 'Müşteri borçları ve tahsilat', icon: 'book-outline', href: '/customers' },
       { title: 'Gün sonu', subtitle: 'Günü kapatın, özeti saklayın', icon: 'moon-outline', href: '/day-end' },
       { title: 'POS mutabakatı', subtitle: 'POS raporunu satışlarla karşılaştırın', icon: 'card-outline', href: '/pos' },
     ],

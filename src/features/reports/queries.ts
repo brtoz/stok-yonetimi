@@ -2,8 +2,8 @@ import type { Db } from '@/db/types';
 import type { Day, DayRange } from '@/lib/dates';
 import { formatQty } from '@/lib/numbers';
 import { getPosBranchTotals, posDifference } from '@/services/dayEnd';
-import { methodGroup, type MethodGroup, type MovementType, type PaymentMethod } from '@/services/domain';
-import { getSalesSummary, getStockReport, inBranch, scopeParams, type Scope } from '@/services/reports';
+import { methodGroup, type MovementType, type SalePaymentMethod } from '@/services/domain';
+import { getSalesSummary, getStockReport, inBranch, scopeParams, type Scope, type TillGroups } from '@/services/reports';
 
 export { getStockByUnit } from '@/services/reports';
 
@@ -96,13 +96,13 @@ export interface PosDayRow {
   open: number;
 }
 /**
- * POS raporu olan ya da kartla satış yapılan gün ve şubeler (yeniden eskiye).
+ * POS raporu olan ya da kartla ödeme alınan gün ve şubeler (yeniden eskiye).
  * Her satır tek şubeye aittir; bir şubenin POS'u diğerinin satışıyla karşılaştırılmaz.
  */
 export async function getPosDays(db: Db, range: Scope): Promise<PosDayRow[]> {
   const params = scopeParams(range);
-  const payments = await db.all<{ day: Day; branch_id: number; method: PaymentMethod; amount: number }>(
-    `SELECT day, branch_id, payment_method AS method, SUM(amount) AS amount FROM payment_facts
+  const payments = await db.all<{ day: Day; branch_id: number; method: SalePaymentMethod; amount: number }>(
+    `SELECT day, branch_id, payment_method AS method, SUM(amount) AS amount FROM till_facts
       WHERE day BETWEEN ? AND ? AND ${inBranch('branch_id')} GROUP BY day, branch_id, payment_method`, params);
   const reports = await getPosBranchTotals(db, range);
   const records = await db.all<{ day: Day; branch_id: number; matched: number; open: number }>(
@@ -111,11 +111,11 @@ export async function getPosDays(db: Db, range: Scope): Promise<PosDayRow[]> {
   const names = new Map((await db.all<{ id: number; name: string }>('SELECT id, name FROM branches')).map((b) => [b.id, b.name]));
 
   const keyOf = (day: Day, branch: number) => `${day}|${branch}`;
-  const groups = new Map<string, Record<MethodGroup, number>>();
+  const groups = new Map<string, Required<TillGroups>>();
   const rows = new Map<string, { day: Day; branchId: number }>();
   for (const p of payments) {
     const key = keyOf(p.day, p.branch_id);
-    const g = groups.get(key) ?? { cash: 0, card: 0, other: 0 };
+    const g = groups.get(key) ?? { cash: 0, card: 0, other: 0, credit: 0 };
     g[methodGroup(p.method)] += p.amount;
     groups.set(key, g);
     if (g.card !== 0) rows.set(key, { day: p.day, branchId: p.branch_id });
@@ -124,10 +124,10 @@ export async function getPosDays(db: Db, range: Scope): Promise<PosDayRow[]> {
   const byKey = new Map(reports.map((r) => [keyOf(r.day, r.branchId), r]));
   for (const [key, r] of byKey) rows.set(key, { day: r.day, branchId: r.branchId });
   return [...rows].sort(([, a], [, b]) => b.day.localeCompare(a.day) || a.branchId - b.branchId).map(([key, { day, branchId }]) => {
-    const own = groups.get(key) ?? { cash: 0, card: 0, other: 0 };
+    const own = groups.get(key) ?? { cash: 0, card: 0, other: 0, credit: 0 };
     const record = records.find((r) => r.day === day && r.branch_id === branchId);
     const pos = byKey.get(key)?.pos ?? null;
-    const difference = pos && posDifference(pos, { groups: own });
+    const difference = pos && posDifference(pos, own);
     const total = pos && (pos.coversAll ? pos.total : pos.card);
     return {
       day, branchId, branchName: names.get(branchId) ?? '', coversAll: !!pos?.coversAll, pos: total, difference,

@@ -132,8 +132,9 @@ describe.each([1, 2, 3, 4, 5, 6])('şubeli rastgele işlemler %i', (seed) => {
       }
     };
     await compare((s) => getSalesSummary(db, s), (s: SalesSummary) => {
-      const { margin, payments, groups, ...rest } = s;
+      const { margin, payments, groups, collections, ...rest } = s;
       void margin;
+      expect(collections).toBeUndefined();
       return { ...rest, ...payments, ...groups };
     });
     await compare((s) => getProductSales(db, s), (rows) => Object.fromEntries(rows.flatMap((r) => [[`q${r.product_id}`, r.quantity], [`r${r.product_id}`, r.revenue], [`c${r.product_id}`, r.cost], [`p${r.product_id}`, r.profit]])));

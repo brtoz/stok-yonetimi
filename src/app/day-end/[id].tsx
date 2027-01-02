@@ -5,6 +5,7 @@ import { ExportButton } from '@/features/reports/ExportButton';
 import { getBranchLabel } from '@/features/reports/queries';
 import { ReportList } from '@/features/reports/ReportList';
 import { formatDateTime, formatDay } from '@/lib/dates';
+import { formatMoney } from '@/lib/numbers';
 import { getClosing } from '@/services/dayEnd';
 import { getSettings } from '@/services/settings';
 import { Card, EmptyState, ErrorState, InfoRow, Loading, Notice, Screen, Txt, useQuery } from '@/ui';
@@ -33,6 +34,7 @@ export default function ClosingScreen() {
                 <InfoRow label="Arşivlenme" value={formatDateTime(data.closing.created_at)} />
                 <InfoRow label="Kapsanan aralık" value={coverage(data.closing.data)} />
                 <InfoRow label="Saat dilimi" value={data.closing.time_zone} />
+                {data.closing.data.cash ? <InfoRow label="Kasada olması gereken nakit" value={formatMoney(data.closing.data.cash.expected)} /> : null}
                 <InfoRow label="POS farkı" value={data.closing.data.posDifference === null ? 'Rapor yoktu' : differenceText(data.closing.data.posDifference)} />
                 {data.closing.note ? <InfoRow label="Not" value={data.closing.note} /> : null}
               </Card>

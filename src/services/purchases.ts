@@ -4,7 +4,7 @@ import { AppError } from '@/lib/errors';
 import { lineTotal, QTY } from '@/lib/numbers';
 import { blankToNull } from '@/lib/text';
 
-import type { PaymentMethod } from './domain';
+import { isMoneyMethod, type PaymentMethod } from './domain';
 import { MANUAL_PRICE_SOURCES, recordPrice } from './products';
 import { getSettings } from './settings';
 import { applyMovement, getBranchStock, singlePiece } from './stock';
@@ -73,6 +73,7 @@ export function createPurchase(db: Db, input: PurchaseInput): Promise<number> {
       && (!Number.isSafeInteger(i.totalPrice) || Math.abs(i.totalPrice * QTY - i.quantity * i.unitPrice) > i.quantity / 2 + QTY / 2))) {
       throw new AppError('Satır toplamı miktar ve birim fiyatla uyuşmuyor.');
     }
+    if (!isMoneyMethod(input.paymentMethod)) throw new AppError('Ödeme yöntemi seçin.');
     const day = input.day ?? toDay();
     if (!isDay(day) || day > toDay()) throw new AppError('Alış tarihi bugünden ileri olamaz.');
     const total = input.items.reduce((sum, i) => sum + itemTotal(i), 0);

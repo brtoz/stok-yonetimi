@@ -11,6 +11,8 @@ import { loadReport } from '@/features/reports/load';
 import { validateBackup } from '@/lib/backupCheck';
 import { addDays, toDay } from '@/lib/dates';
 import { saveCategory } from '@/services/categories';
+import { saveBranch, transferStock } from '@/services/branches';
+import { addOpeningDebt, collectPayment, getBalance, saveCustomer } from '@/services/customers';
 import { closeDay, listClosings } from '@/services/dayEnd';
 import { createProduct, getProduct, updateProduct, type ProductInput } from '@/services/products';
 import { cancelPurchase, createPurchase, getPurchaseItems } from '@/services/purchases';
@@ -111,4 +113,57 @@ it('dolu V1 yedeği yükseltilince tek şubeli V2 verisiyle birebir aynı olur v
   expect(await verifyStockIntegrity(old.db)).toEqual([]);
   // Aynı POS dosyası yeniden gelince mükerrer sayılır
   expect(await importTransactions(old.db, { type: 'pos', source: 'csv', rows: [{ line: 1, day: today, minutes: 0, amount: 72_000, number: null, group: 'card', rawMethod: 'Kart' }] })).toMatchObject({ added: 0, duplicates: 1 });
+});
+
+it('dolu V2 yedeği (şubeler, bölünmüş ödeme, iade, eşleştirme) yükseltilince hiçbir satır kaybolmaz ve veresiye çalışır', async () => {
+  const source = open();
+  await migrate(source.raw);
+  const ids = await fill(source.db);
+  const branch = await saveBranch(source.db, { name: 'Çarşı', kind: 'branch' });
+  await transferStock(source.db, { fromBranchId: 1, toBranchId: branch, items: [{ productId: ids.a, quantity: 2000 }] });
+  const split = await createSale(source.db, {
+    branchId: branch, items: [{ productId: ids.a, quantity: 2000, unitPrice: 3000 }],
+    payments: [{ method: 'cash', amount: 1000 }, { method: 'credit_card', amount: 4500, reference: '12' }, { method: 'other', amount: 500 }],
+  });
+  await createReturn(source.db, { saleId: split, items: [{ saleItemId: (await getSaleItems(source.db, split))[0].id, quantity: 1000, restockable: true }], refundMethod: 'transfer', branchId: 1 });
+
+  const old = open();
+  await migrate(old.raw, 2);
+  await old.raw.exec('PRAGMA foreign_keys = OFF; DELETE FROM branches; DELETE FROM settings; DELETE FROM categories;');
+  const tables = await tablesOf(old.raw);
+  for (const table of tables) {
+    const columns = (await old.raw.all<{ name: string }>(`PRAGMA table_info(${table})`, [])).map((c) => c.name);
+    for (const r of await source.raw.all<Row>(`SELECT ${columns.join(',')} FROM ${table}`, [])) {
+      await old.raw.run(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`, columns.map((c) => r[c]));
+    }
+  }
+  await old.raw.exec('PRAGMA foreign_keys = ON');
+  // Kimlikler boşluklu olsa da korunur.
+  await old.raw.exec("UPDATE sale_payments SET id = id + 100 WHERE payment_method = 'other'");
+  const views = ['payment_facts', 'sale_facts'];
+  const read = async (raw: RawDriver, names: string[]) => {
+    const result: [string, Row[]][] = [];
+    for (const name of names) result.push([name, (await raw.all<Row>(`SELECT * FROM ${name}`, [])).map(({ customer_id: _a, credit_amount: _b, is_credit: _c, ...r }) => r)]);
+    return result;
+  };
+  const before = await read(old.raw, [...tables, ...views]);
+  expect(before.filter(([name, rows]) => !rows.length && name !== 'notifications').map(([name]) => name)).toEqual([]);
+
+  await validateBackup(old.raw);
+  expect(await read(old.raw, [...tables, ...views])).toEqual(before);
+  expect(await old.raw.all('PRAGMA foreign_key_check', [])).toEqual([]);
+  expect(await old.raw.all("SELECT name FROM sqlite_master WHERE name LIKE '%_v2'", [])).toEqual([]);
+  expect(await verifyStockIntegrity(old.db)).toEqual([]);
+
+  // Yeni ödeme satırı eski bir kimliği yeniden kullanmaz; satış silinirse ödemesi de silinir (FK yerinde).
+  const customer = await saveCustomer(old.db, { name: 'Ayşe Hanım' });
+  const sale = await createSale(old.db, { customerId: customer, items: [{ productId: ids.a, quantity: 1000, unitPrice: 3000 }], payments: [{ method: 'credit', amount: 2000 }, { method: 'cash', amount: 1000 }] });
+  expect(await old.db.get('SELECT MIN(id) > (SELECT MAX(id) FROM sale_payments WHERE sale_id <> ?) AS ok FROM sale_payments WHERE sale_id = ?', [sale, sale])).toEqual({ ok: 1 });
+  await expect(old.db.run('INSERT INTO sale_payments (sale_id, payment_method, amount) VALUES (9999, ?, 1)', ['cash'])).rejects.toThrow('FOREIGN KEY');
+  await addOpeningDebt(old.db, { customerId: customer, amount: 500 });
+  await collectPayment(old.db, { customerId: customer, amount: 300, method: 'cash' });
+  expect(await getBalance(old.db, customer)).toBe(2200);
+  // Defterden önceki satışın iadesi borca dokunmaz.
+  await createReturn(old.db, { saleId: split, items: [{ saleItemId: (await getSaleItems(old.db, split))[0].id, quantity: 1000, restockable: true }], refundMethod: 'cash' });
+  expect(await getBalance(old.db, customer)).toBe(2200);
 });

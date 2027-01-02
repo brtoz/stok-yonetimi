@@ -17,6 +17,7 @@ const LOOK: Record<NotificationKind, { icon: IconName; tone: Tone }> = {
   pos: { icon: 'card-outline', tone: 'warning' },
   price: { icon: 'pricetag-outline', tone: 'primary' },
   backup: { icon: 'cloud-offline-outline', tone: 'warning' },
+  promise: { icon: 'book-outline', tone: 'warning' },
 };
 
 export default function NotificationsScreen() {

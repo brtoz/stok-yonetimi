@@ -5,7 +5,7 @@ import type { PaymentDraft, SplitRow } from '@/features/transactions/payment';
 import { readBatchLine } from '@/features/batches/purchaseLines';
 import type { DraftType } from '@/lib/drafts';
 import { formatMoney } from '@/lib/numbers';
-import { PAYMENT_METHODS } from '@/services/domain';
+import { PAYMENT_METHODS, SALE_PAYMENT_METHODS, type PaymentMethod } from '@/services/domain';
 import type { PaymentState } from '@/services/purchases';
 
 /** Ürünün adı yalnızca silinmiş ürünü anlatmak içindir; kalan bilgiler devam ederken veritabanından okunur. */
@@ -19,6 +19,8 @@ export interface SaleDraft {
   moment: MomentInput;
   expected?: ExpectedSale;
   payment: PaymentDraft | null;
+  /** Veresiye defterinden önceki taslaklarda yoktur */
+  customerId?: number | null;
 }
 export interface PurchaseDraft {
   cart: PurchaseCart;
@@ -30,7 +32,7 @@ export interface PurchaseDraft {
   day: string;
   state: PaymentState;
   paidText: string;
-  method: PaymentDraft['method'];
+  method: PaymentMethod;
   note: string;
 }
 
@@ -47,11 +49,13 @@ const shape = <T>(fields: { [K in keyof Required<T>]: Check }) => (v: unknown): 
   typeof v === 'object' && v !== null && Object.entries<Check>(fields).every(([key, check]) => check((v as Record<string, unknown>)[key]));
 
 const method = oneOf(...PAYMENT_METHODS);
+const saleMethod = oneOf(...SALE_PAYMENT_METHODS);
 const moment = shape<MomentInput>({ day: text, time: text });
-const expected = shape<ExpectedSale>({ day: text, branchId: int, amount: int, method: optional(method), reference: optional(text), timeMissing: flag });
+const expected = shape<ExpectedSale>({ day: text, branchId: int, amount: int, method: optional(saleMethod), reference: optional(text), timeMissing: flag });
 const payment = shape<PaymentDraft>({
-  mode: oneOf('single', 'split'), method, reference: text, received: text, note: text,
-  rows: filled(shape<SplitRow>({ key: int, method, amount: text, reference: text })),
+  mode: oneOf('single', 'split'), method: saleMethod, reference: text, received: text, note: text,
+  paidNow: optional(text), paidMethod: optional(method),
+  rows: filled(shape<SplitRow>({ key: int, method: saleMethod, amount: text, reference: text })),
 });
 
 export const COUNT_DRAFT: DraftType<CountDraft> = {
@@ -63,7 +67,7 @@ export const COUNT_DRAFT: DraftType<CountDraft> = {
 export const SALE_DRAFT: DraftType<SaleDraft> = {
   kind: 'sale', version: 1,
   valid: shape<SaleDraft>({
-    branchId: int, discount: text, discountKind: oneOf('amount', 'percent'), moment, expected: optional(expected), payment: nullable(payment),
+    branchId: int, discount: text, discountKind: oneOf('amount', 'percent'), moment, expected: optional(expected), payment: nullable(payment), customerId: optional(nullable(int)),
     lines: filled(shape<CartLine>({ productId: int, name: text, unit: text, qty: text, price: text, discount: text, discountKind: oneOf('amount', 'percent'), listPrice: optional(int) })),
   }),
 };

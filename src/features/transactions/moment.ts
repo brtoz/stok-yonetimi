@@ -1,5 +1,5 @@
 import { isDay, toDay, type Day } from '@/lib/dates';
-import { methodGroup, type MethodGroup, type PaymentMethod } from '@/services/domain';
+import { methodGroup, type SaleMethodGroup, type SalePaymentMethod } from '@/services/domain';
 import { parseTimeText, timeOn } from '@/services/notifications';
 import { saleMomentError } from '@/services/sales';
 
@@ -27,14 +27,14 @@ export interface ExpectedSale {
   branchId: number;
   amount: number;
   /** Raporda yöntem belli değilse boş */
-  method?: PaymentMethod;
+  method?: SalePaymentMethod;
   reference?: string;
   timeMissing: boolean;
 }
-const METHODS: Record<MethodGroup, PaymentMethod> = { cash: 'cash', card: 'credit_card', other: 'other' };
+const METHODS: Record<SaleMethodGroup, SalePaymentMethod> = { cash: 'cash', card: 'credit_card', other: 'other', credit: 'credit' };
 
 type LinkParams = Partial<Record<'day' | 'time' | 'branch' | 'method' | 'expected' | 'reference', string>>;
-export function saleLinkParams(row: { day: Day; branchId: number; minutes: number | null; amount: number; group: MethodGroup | null; number: string | null }): LinkParams {
+export function saleLinkParams(row: { day: Day; branchId: number; minutes: number | null; amount: number; group: SaleMethodGroup | null; number: string | null }): LinkParams {
   const pad = (n: number) => String(n).padStart(2, '0');
   return {
     day: row.day, branch: String(row.branchId), expected: String(row.amount),
@@ -51,9 +51,9 @@ export function momentOf(params: LinkParams): { moment: MomentInput; expected?: 
   if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(branchId) || branchId <= 0) return { moment };
   return {
     moment,
-    expected: { day, branchId, amount, method: METHODS[params.method as MethodGroup], reference: params.reference || undefined, timeMissing: !moment.time },
+    expected: { day, branchId, amount, method: METHODS[params.method as SaleMethodGroup], reference: params.reference || undefined, timeMissing: !moment.time },
   };
 }
 /** Rapordaki işlem numarası yalnızca aynı yöntemle ödenen tutara yazılır. */
-export const referenceFor = (expected: ExpectedSale | undefined, method: PaymentMethod): string | undefined =>
+export const referenceFor = (expected: ExpectedSale | undefined, method: SalePaymentMethod): string | undefined =>
   expected && (!expected.method || methodGroup(expected.method) === methodGroup(method)) ? expected.reference : undefined;

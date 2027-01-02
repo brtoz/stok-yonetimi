@@ -4,7 +4,8 @@ import { costTotal, formatMoney, formatPercent, formatQty, lineTotal } from '@/l
 import { searchKey } from '@/lib/text';
 import { countUndatedBatches, dayCount, listDatedBatches, type CostedBatch } from '@/services/analysis';
 import { EXPIRY_LABELS, type ExpiryStatus } from '@/services/batches';
-import { MOVEMENT_LABELS, PAYMENT_LABELS, PAYMENT_METHODS, STOCK_STATUS_LABELS, stockStatus } from '@/services/domain';
+import { getDebtAges, getReceivables, listCustomers, type CustomerRow, type DebtAges } from '@/services/customers';
+import { MOVEMENT_LABELS, PAYMENT_LABELS, PAYMENT_METHODS, refundLabel, SALE_PAYMENT_METHODS, STOCK_STATUS_LABELS, stockStatus } from '@/services/domain';
 import { effectivePrice, listProducts } from '@/services/products';
 import { listPurchases, PAYMENT_STATE_LABELS, paymentState } from '@/services/purchases';
 import {
@@ -53,15 +54,28 @@ export const salesStats = (s: SalesSummary, products: Pick<ProductSalesRow, 'uni
 
 export const paymentTable = (s: SalesSummary): ReportTable =>
   table({
-    title: 'Tahsilat',
-    items: [...PAYMENT_METHODS],
+    title: 'Ödeme yöntemleri',
+    items: SALE_PAYMENT_METHODS.filter((m) => m !== 'credit' || s.payments.credit),
     columns: [
       { label: 'Ödeme yöntemi', type: 'text', get: (m) => PAYMENT_LABELS[m], total: 'Toplam' },
-      { label: 'Net tahsilat', type: 'money', get: (m) => s.payments[m], total: s.groups.cash + s.groups.card + s.groups.other },
+      { label: 'Net tutar', type: 'money', get: (m) => s.payments[m] ?? 0, total: s.groups.cash + s.groups.card + s.groups.other + (s.payments.credit ?? 0) },
     ],
-    note: 'İade ve iptaller düşülmüştür.',
-    view: (m) => ({ key: m, title: PAYMENT_LABELS[m], value: formatMoney(s.payments[m]) }),
+    note: `İade ve iptaller düşülmüştür.${s.payments.credit ? ' Veresiye, parası henüz alınmamış satıştır.' : ''}`,
+    view: (m) => ({ key: m, title: PAYMENT_LABELS[m], value: formatMoney(s.payments[m] ?? 0) }),
   });
+
+/** Veresiye tahsilatı; hareket yoksa ve eski arşivlerde boş liste */
+export const collectionTables = ({ collections: c }: SalesSummary): ReportTable[] => (c ? [table({
+  title: 'Veresiye tahsilatı',
+  items: PAYMENT_METHODS.filter((m) => c.received[m] || c.paidBack[m]),
+  columns: [
+    { label: 'Ödeme yöntemi', type: 'text', get: (m) => PAYMENT_LABELS[m], total: 'Toplam' },
+    { label: 'Tahsilat', type: 'money', get: (m) => c.received[m], total: c.receivedTotal },
+    { label: 'Geri verilen', type: 'money', get: (m) => c.paidBack[m], total: c.paidBackTotal },
+  ],
+  note: 'Ciroya ve kâra dahil değildir; satış, yapıldığı gün sayılmıştır.',
+  view: (m) => ({ key: m, title: PAYMENT_LABELS[m], value: formatMoney(c.received[m]), ...(c.paidBack[m] ? { subtitle: `Müşteriye geri verilen ${formatMoney(c.paidBack[m])}` } : {}) }),
+})] : []);
 
 export const productTable = (products: ProductSalesRow[], title = 'Ürünlere göre'): ReportTable =>
   table({
@@ -103,7 +117,7 @@ export const categoryChart = (categories: CategorySalesRow[]): ReportChart[] =>
 const NO_SALES = { title: 'Bu dönemde satış yok', message: 'Başka bir dönem seçin ya da yeni bir satış kaydedin.' };
 
 export interface ReportInput {
-  stats: ReportStat[]; tables: ReportTable[]; charts: ReportChart[]; empty?: ReportResult['empty']; notes?: string[]; range?: string; title?: string;
+  stats: ReportStat[]; tables: ReportTable[]; charts: ReportChart[]; empty?: ReportResult['empty']; notes?: string[]; range?: string; title?: string; method?: string;
 }
 /** Bütün raporların ortak başlık bilgisi: işletme, şube, dönem, saat dilimi, yöntem. */
 export async function reportBuilder(db: Db, title: string, range: Scope): Promise<(input: ReportInput) => ReportResult> {
@@ -115,7 +129,7 @@ export async function reportBuilder(db: Db, title: string, range: Scope): Promis
     empty: input.empty,
     doc: {
       title: input.title ?? title, businessName: settings.businessName, branch, range: input.range ?? formatRange(range), createdAt, timeZone: timeZoneLabel(fromDay(range.from).getTime()),
-      methodNote: methodNote(settings), notes: input.notes ?? [], stats: input.stats, tables: input.tables,
+      methodNote: input.method ?? methodNote(settings), notes: input.notes ?? [], stats: input.stats, tables: input.tables,
       fileName: fileName(`${input.title ?? title}${range.branchId && branch ? ` ${branch}` : ''}`, range),
     },
   });
@@ -152,6 +166,7 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
         ],
         tables: [
           paymentTable(summary),
+          ...collectionTables(summary),
           categoryTable(categories),
           productTable(products),
           ...(single ? [] : [table({
@@ -415,7 +430,7 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
           { label: byBranch ? 'POS raporu olmayan gün (şube bazında)' : 'POS raporu olmayan gün', type: 'int', value: days.length - reported.length },
         ],
         empty: days.length ? undefined : { title: 'Karşılaştırılacak kayıt yok', message: 'Bu dönemde POS raporu ya da kartlı satış bulunmuyor.' },
-        notes: ['Yalnız kart içeren POS raporları kart tahsilatıyla, kasa raporları bütün tahsilatla karşılaştırılır. Toplamlara yalnızca raporu olan günler katılır.', ...(byBranch ? ['Her şubenin POS raporu yalnızca o şubenin satışlarıyla karşılaştırılır.'] : [])],
+        notes: ['Yalnız kart içeren POS raporları kart tahsilatıyla, kasa raporları bütün ödemelerle karşılaştırılır. Veresiye tahsilatı dahildir; veresiye satış yalnızca rapor onu ayrıca listeliyorsa katılır. Toplamlara yalnızca raporu olan günler katılır.', ...(byBranch ? ['Her şubenin POS raporu yalnızca o şubenin satışlarıyla karşılaştırılır.'] : [])],
         charts: reported.length ? [{ kind: 'trend', type: 'bar', title: 'Uygulama ve POS', label: 'Uygulama', secondary: 'POS', points: [...points].map(([day, p]) => ({ key: day, label: `${day.slice(8)}.${day.slice(5, 7)}`, value: p.app, secondary: p.pos })) }] : [],
         tables: [table({
           title: 'Günlere göre',
@@ -468,7 +483,7 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
               { label: 'Miktar', type: 'qty', get: (r) => r.quantity },
               { label: 'Birim', type: 'text', get: (r) => r.unit },
               { label: 'Tutar', type: 'money', get: (r) => r.amount, total },
-              { label: 'İade yöntemi', type: 'text', get: (r) => PAYMENT_LABELS[r.refund_method] },
+              { label: 'İade yöntemi', type: 'text', get: (r) => refundLabel(r) },
               { label: 'Neden', type: 'text', get: (r) => r.reason },
               { label: 'Ürün durumu', type: 'text', get: (r) => (r.restockable ? 'Stoka döndü' : 'Satılamaz') },
             ],
@@ -576,8 +591,64 @@ export async function loadReport(db: Db, type: ReportType, range: Scope, order: 
         })),
       });
     }
+
+    case 'receivables': {
+      const today = toDay();
+      const totals = await getReceivables(db);
+      const debtors = await listCustomers(db, { filter: 'debt', sort: 'balance' });
+      const creditors = (await listCustomers(db, { filter: 'credit', sort: 'balance' })).reverse();
+      const ages = await getDebtAges(db, today);
+      const age = (c: CustomerRow, i: number) => ages.get(c.id)?.[i] ?? 0;
+      const sums = AGES.map((_, i) => sumOf(debtors, (c) => age(c, i)));
+      // Bakiye işletme genelindedir ve rapor anına aittir; şube ve dönem süzgeci uygulanmaz.
+      const receivables = await reportBuilder(db, title, { from: today, to: today });
+      return receivables({
+        range: `Rapor anındaki durum: ${formatDay(today)}`,
+        stats: [
+          { label: 'Toplam alacak', type: 'money', value: totals.debt, icon: 'book-outline' },
+          { label: 'Borçlu müşteri', type: 'int', value: totals.debtors, icon: 'people-outline' },
+          { label: '90 günden eski alacak', type: 'money', value: sums[3] },
+          { label: 'Veresiye sınırını aşan müşteri', type: 'int', value: totals.overLimit },
+          { label: 'Ödeme sözünün günü geçen müşteri', type: 'int', value: totals.promisePassed },
+          { label: 'Müşterilerin dükkândan alacağı', type: 'money', value: totals.credit },
+        ],
+        empty: debtors.length || creditors.length ? undefined : { title: 'Açık veresiye yok', message: 'Borcu ya da alacağı olan müşteriler burada listelenir.' },
+        method: 'Ödemeler en eski borcu önce kapatır; borcun yaşı kalan kısmın yazıldığı güne göre hesaplanır.',
+        charts: debtors.length ? [{ kind: 'share', title: 'Borcun yaşı', items: AGES.map((a, i) => ({ key: a.label, label: a.label, value: sums[i], color: a.color })) }] : [],
+        tables: [
+          table({
+            title: 'Borçlu müşteriler',
+            items: debtors,
+            columns: [
+              { label: 'Müşteri', type: 'text', get: (c) => c.name, total: 'Toplam' },
+              { label: 'Borç', type: 'money', get: (c) => c.balance, total: totals.debt },
+              ...AGES.map((a, i) => ({ label: a.label, type: 'money' as const, get: (c: CustomerRow) => age(c, i), total: sums[i] })),
+              { label: 'En eski borç', type: 'day', get: (c) => c.oldest_debt_day },
+              { label: 'Ödeme sözü', type: 'day', get: (c) => c.promised_day },
+            ],
+            emptyText: 'Borcu olan müşteri yok.',
+            view: (c) => ({
+              key: String(c.id), title: c.name, value: formatMoney(c.balance), href: `/customer/${c.id}`, tone: age(c, 3) ? 'danger' : undefined,
+              subtitle: [agesText(ages.get(c.id)), c.promised_day && `Ödeme sözü ${formatDayShort(c.promised_day)}`].filter(Boolean).join('\n'),
+            }),
+          }),
+          ...(creditors.length ? [table({
+            title: 'Alacaklı müşteriler',
+            items: creditors,
+            columns: [
+              { label: 'Müşteri', type: 'text', get: (c) => c.name, total: 'Toplam' },
+              { label: 'Alacağı', type: 'money', get: (c) => -c.balance, total: totals.credit },
+            ],
+            note: 'Borcundan fazla ödeme yapmış ya da ödediği ürünü iade etmiş müşterilerdir.',
+            view: (c) => ({ key: String(c.id), title: c.name, value: formatMoney(-c.balance), href: `/customer/${c.id}` }),
+          })] : []),
+        ],
+      });
+    }
   }
 }
+const AGES = [{ label: '0-30 gün', color: '#16A34A' }, { label: '31-60 gün', color: '#F2B45C' }, { label: '61-90 gün', color: '#E58A16' }, { label: '90 günden eski', color: '#DC2626' }];
+const agesText = (ages: DebtAges | undefined) => AGES.flatMap((a, i) => (ages?.[i] ? `${a.label}: ${formatMoney(ages[i])}` : [])).join(' · ');
 const EXPIRY_ORDER: ExpiryStatus[] = ['expired', 'today', 'soon', 'ok'];
 const EXPIRY_COLORS: Record<ExpiryStatus, string> = { expired: '#DC2626', today: '#E58A16', soon: '#F2B45C', ok: '#16A34A' };
 

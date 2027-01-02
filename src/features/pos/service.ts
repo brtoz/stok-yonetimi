@@ -2,8 +2,9 @@ import type { Db, SqlValue } from '@/db/types';
 import { formatDay, isDay, toDay, type Day } from '@/lib/dates';
 import { AppError } from '@/lib/errors';
 import { blankToNull } from '@/lib/text';
-import { getPosTotals, type PosTotals } from '@/services/dayEnd';
-import { methodGroup, type MethodGroup, type PaymentMethod } from '@/services/domain';
+import { comparesCredit, creditLeftOut, getPosTotals, type PosTotals } from '@/services/dayEnd';
+import { collectPayment, type EntryResult } from '@/services/customers';
+import { isCreditText, methodGroup, type PaymentMethod, type SaleMethodGroup, type SalePaymentMethod } from '@/services/domain';
 import { getSettings } from '@/services/settings';
 
 import { buildUnits, matchTransactions, suggestByTime, type EngineTx, type Fact, type MatchStatus, type Outcome, type Unit } from './engine';
@@ -31,6 +32,8 @@ export interface PosReport {
   cash_amount: number;
   card_amount: number;
   other_amount: number;
+  /** Veresiye satırları; `other_amount` içinde değildir */
+  credit_amount: number;
   refund_amount: number;
   transaction_count: number;
   has_transactions: number;
@@ -56,9 +59,9 @@ interface RecordRow {
 
 async function refreshReport(tx: Db, id: number): Promise<void> {
   await tx.run(
-    `UPDATE pos_reports SET (total_amount, cash_amount, card_amount, other_amount, refund_amount, transaction_count) =
+    `UPDATE pos_reports SET (total_amount, cash_amount, card_amount, other_amount, credit_amount, refund_amount, transaction_count) =
        (SELECT COALESCE(SUM(amount),0), COALESCE(SUM(CASE WHEN method_group = 'cash' THEN amount END),0), COALESCE(SUM(CASE WHEN method_group = 'card' THEN amount END),0),
-               COALESCE(SUM(CASE WHEN method_group = 'other' THEN amount END),0), COALESCE(SUM(CASE WHEN amount < 0 THEN -amount END),0), COUNT(*)
+               COALESCE(SUM(CASE WHEN method_group = 'other' AND NOT is_credit THEN amount END),0), COALESCE(SUM(CASE WHEN is_credit THEN amount END),0), COALESCE(SUM(CASE WHEN amount < 0 THEN -amount END),0), COUNT(*)
           FROM pos_transactions WHERE pos_report_id = ?) WHERE id = ?`, [id, id]);
 }
 
@@ -124,8 +127,12 @@ export async function importTransactions(db: Db, input: ImportInput): Promise<Im
       for (let i = 0; i < rows.length; i += 100) {
         const part = rows.slice(i, i + 100);
         await tx.run(
-          `INSERT INTO pos_transactions (branch_id, pos_report_id, transaction_number, day, time_minutes, amount, method_group, raw_method, fingerprint) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?)').join(',')}`,
-          part.flatMap((r): SqlValue[] => [branchId, lastId, r.number, r.day, r.minutes, r.amount, input.type === 'pos' ? 'card' : r.group, r.rawMethod, branchPrefix(branchId) + r.fingerprint]));
+          `INSERT INTO pos_transactions (branch_id, pos_report_id, transaction_number, day, time_minutes, amount, method_group, raw_method, fingerprint, is_credit) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?,?)').join(',')}`,
+          part.flatMap((r): SqlValue[] => {
+            // Veresiye satırının grubu hep 'other' kalır; yoksa tutarı hem yönteminde hem veresiyede toplanırdı.
+            const isCredit = input.type === 'register' && isCreditText(r.rawMethod);
+            return [branchId, lastId, r.number, r.day, r.minutes, r.amount, input.type === 'pos' ? 'card' : isCredit ? 'other' : r.group, r.rawMethod, branchPrefix(branchId) + r.fingerprint, isCredit ? 1 : 0];
+          }));
       }
       await refreshReport(tx, lastId);
       days.push({ day, added: rows.length });
@@ -145,26 +152,28 @@ export interface ManualReport {
   cash?: number | null;
   card?: number | null;
   other?: number | null;
+  /** Rapor veresiyeyi ayrıca gösteriyorsa */
+  credit?: number | null;
   refund?: number;
   count?: number;
   notes?: string;
 }
 export async function saveManualReport(db: Db, input: ManualReport): Promise<number> {
-  const split = input.type === 'pos' ? [0, input.total, 0] : [input.cash, input.card, input.other];
+  const split = input.type === 'pos' ? [0, input.total, 0, 0] : [input.cash, input.card, input.other, input.credit];
   const known = split.some((v) => v !== null && v !== undefined);
-  const [cash, card, other] = split.map((v) => v ?? 0);
+  const [cash, card, other, credit] = split.map((v) => v ?? 0);
   const refund = input.refund ?? 0;
   const count = input.count ?? 0;
   if (!isDay(input.day) || input.day > toDay()) throw new AppError('Rapor tarihi gelecekte olamaz.');
-  if (![input.total, cash, card, other, refund, count].every(Number.isSafeInteger)) throw new AppError('Tutar geçersiz.');
+  if (![input.total, cash, card, other, credit, refund, count].every(Number.isSafeInteger)) throw new AppError('Tutar geçersiz.');
   if (refund < 0 || count < 0) throw new AppError('İade tutarı ve işlem sayısı eksi olamaz.');
-  if (known && cash + card + other !== input.total) throw new AppError('Nakit, kart ve diğer tutarların toplamı rapor toplamına eşit olmalıdır.');
+  if (known && cash + card + other + credit !== input.total) throw new AppError('Nakit, kart, diğer ve veresiye tutarlarının toplamı rapor toplamına eşit olmalıdır.');
   return db.tx(async (tx) => {
     const branchId = input.branchId ?? (await getSettings(tx)).activeBranchId;
     const { lastId } = await tx.run(
-      `INSERT INTO pos_reports (branch_id, report_day, report_type, source, total_amount, cash_amount, card_amount, other_amount, refund_amount, transaction_count, has_transactions, notes, created_at)
-       VALUES (?,?,?,'manual',?,?,?,?,?,?,0,?,?)`,
-      [branchId, input.day, input.type, input.total, cash, card, other, refund, count, blankToNull(input.notes), Date.now()]);
+      `INSERT INTO pos_reports (branch_id, report_day, report_type, source, total_amount, cash_amount, card_amount, other_amount, credit_amount, refund_amount, transaction_count, has_transactions, notes, created_at)
+       VALUES (?,?,?,'manual',?,?,?,?,?,?,?,0,?,?)`,
+      [branchId, input.day, input.type, input.total, cash, card, other, credit, refund, count, blankToNull(input.notes), Date.now()]);
     await writeDay(tx, input.day, branchId);
     return lastId;
   });
@@ -185,25 +194,27 @@ export function deleteReport(db: Db, id: number): Promise<void> {
 
 /* ---------- Eşleştirme ---------- */
 
-/** Günün ödeme hareketleri. Aynı gün iptal edilen satış iki yönde de sayılmaz. */
+/** Günün ödeme, tahsilat ve para iadesi hareketleri. Aynı gün iptal edilen kayıt iki yönde de sayılmaz. */
 export async function getUnits(db: Db, day: Day, branchId: number): Promise<Unit[]> {
-  const rows = await db.all<{ kind: Fact['kind']; ref_id: number; sale_id: number; payment_method: PaymentMethod; amount: number; payment_reference: string | null; at: number; transaction_number: string }>(
-    `SELECT f.kind, f.ref_id, f.sale_id, f.payment_method, f.amount, f.payment_reference, f.at, s.transaction_number
-       FROM payment_facts f JOIN sales s ON s.id = f.sale_id
+  const rows = await db.all<{ kind: Fact['kind']; ref_id: number; sale_id: number | null; customer_id: number | null; customer_name: string | null; payment_method: SalePaymentMethod; amount: number; payment_reference: string | null; at: number; transaction_number: string | null }>(
+    `SELECT f.kind, f.ref_id, f.sale_id, f.payment_method, f.amount, f.payment_reference, f.at, s.transaction_number, c.id AS customer_id, c.name AS customer_name
+       FROM till_facts f LEFT JOIN sales s ON s.id = f.sale_id LEFT JOIN customer_entries e ON f.sale_id IS NULL AND e.id = f.ref_id
+       LEFT JOIN customers c ON c.id = COALESCE(s.customer_id, f.customer_id)
       WHERE f.day = ? AND f.branch_id = ? AND NOT (f.kind IN ('sale','cancel') AND s.status = 'cancelled' AND s.cancelled_day = s.sale_day)
+        AND NOT (f.sale_id IS NULL AND e.cancelled_day IS NOT NULL AND e.cancelled_day = e.day)
       ORDER BY f.at, f.kind, f.ref_id, f.payment_method, f.amount, f.payment_reference`, [day, branchId]);
   return buildUnits(rows.map((r) => {
     const at = new Date(r.at);
     return {
       kind: r.kind, refId: r.ref_id, saleId: r.sale_id, group: methodGroup(r.payment_method), amount: r.amount, reference: r.payment_reference,
-      saleNumber: r.transaction_number, minutes: at.getHours() * 60 + at.getMinutes(),
+      saleNumber: r.transaction_number, customerId: r.customer_id, customerName: r.customer_name, minutes: at.getHours() * 60 + at.getMinutes(),
     };
   }));
 }
 
 const getTransactions = (db: Db, day: Day, branchId: number) =>
   db.all<PosTransaction>(
-    `SELECT id, pos_report_id AS reportId, transaction_number AS number, time_minutes AS minutes, amount, method_group AS "group", raw_method AS rawMethod
+    `SELECT id, pos_report_id AS reportId, transaction_number AS number, time_minutes AS minutes, amount, CASE WHEN is_credit THEN 'credit' ELSE method_group END AS "group", raw_method AS rawMethod
        FROM pos_transactions WHERE day = ? AND branch_id = ? ORDER BY COALESCE(time_minutes, 1440), id`, [day, branchId]);
 const getReports = (db: Db, day: Day, branchId: number) => db.all<PosReport>('SELECT * FROM pos_reports WHERE report_day = ? AND branch_id = ? ORDER BY id', [day, branchId]);
 const getRecords = (db: Db, day: Day, branchId: number) => db.all<RecordRow>('SELECT * FROM reconciliation_records WHERE day = ? AND branch_id = ? ORDER BY id', [day, branchId]);
@@ -242,7 +253,10 @@ function planDay(state: DayState): Plan {
     txs: state.txs, units: state.units.filter(scope), allUnits: state.units,
     fixed: kept.map((r) => ({ posId: r.pos_transaction_id, unitKey: r.unit_key })),
   });
-  const wanted = outcomes.filter((o) => !(state.hasTotalsOnly && o.status === 'missing_in_pos'));
+  // Rapor veresiyeyi ayrıca listelemiyorsa veresiye satış "POS'ta yok" sayılmaz; yöntemi belirsiz satırla yine eşleşebilir.
+  const listsCredit = state.reports.some((r) => r.credit_amount !== 0);
+  const missing = outcomes.filter((o) => o.status === 'missing_in_pos' && (listsCredit || known.get(o.unitKey!)!.group !== 'credit'));
+  const wanted = [...outcomes.filter((o) => o.status !== 'missing_in_pos'), ...(state.hasTotalsOnly ? [] : missing)];
   const signature = (pos: number | null, unit: string | null, status: string, difference: number, candidates: string | null) =>
     [pos, unit, status, difference, candidates].join('|');
   const pending = new Map(wanted.map((o) => [signature(o.posId, o.unitKey, o.status, o.difference, candidateJson(o)), o]));
@@ -256,7 +270,7 @@ function planDay(state: DayState): Plan {
   }
   return {
     insert: [...pending.values()], remove,
-    unlinked: state.hasTotalsOnly ? outcomes.filter((o) => o.status === 'missing_in_pos').map((o) => known.get(o.unitKey!)!) : [],
+    unlinked: state.hasTotalsOnly ? missing.map((o) => known.get(o.unitKey!)!) : [],
   };
 }
 const candidateJson = (o: Outcome) => (o.candidates.length ? JSON.stringify(o.candidates) : null);
@@ -279,11 +293,14 @@ export async function syncDay(db: Db, day: Day, branchId: number): Promise<boole
   return true;
 }
 
-/** Geçmiş bir güne satış eklenince o günün bekleyen kayıtlarını yeniden eşleştirir; sonuç, gün açılmasını beklemez. */
+/** Geçmiş bir güne satış ya da tahsilat eklenince o günün bekleyen kayıtlarını yeniden eşleştirir; sonuç, gün açılmasını beklemez. */
 export async function syncBackdated(db: Db): Promise<void> {
   const days = await db.all<{ day: Day; branch_id: number }>(
-    `SELECT DISTINCT r.day, r.branch_id FROM reconciliation_records r JOIN sales s ON s.sale_day = r.day AND s.branch_id = r.branch_id
-      WHERE r.is_confirmed = 0 AND r.match_status <> 'matched' AND s.sale_at < s.created_at AND s.created_at >= r.created_at`);
+    `SELECT r.day, r.branch_id FROM reconciliation_records r JOIN sales s ON s.sale_day = r.day AND s.branch_id = r.branch_id
+      WHERE r.is_confirmed = 0 AND r.match_status <> 'matched' AND s.sale_at < s.created_at AND s.created_at >= r.created_at
+     UNION
+     SELECT r.day, r.branch_id FROM reconciliation_records r JOIN customer_entries e ON e.day = r.day AND e.branch_id = r.branch_id AND e.payment_method IS NOT NULL
+      WHERE r.is_confirmed = 0 AND r.match_status <> 'matched' AND e.at < e.created_at AND e.created_at >= r.created_at`);
   for (const { day, branch_id } of days) await syncDay(db, day, branch_id);
 }
 
@@ -300,7 +317,8 @@ export interface MatchRecord {
   unit: Unit | null;
   candidates: Unit[];
 }
-export interface Totals { total: number; cash: number; card: number; other: number }
+/** Kart ve nakde veresiye tahsilatı dahildir. `credit`, yalnızca rapor veresiyeyi listeliyorsa toplama girer. */
+export interface Totals { total: number; cash: number; card: number; other: number; credit: number }
 export interface DayDetail {
   day: Day;
   branchId: number;
@@ -314,6 +332,8 @@ export interface DayDetail {
   /** Kapsamdaki uygulama toplamları */
   app: Totals;
   difference: number;
+  /** Rapor veresiyeyi ayrıca listelemediği için farka katılmayan veresiye satış */
+  creditLeftOut: number;
   /** POS raporunda yöntemi belli olmayan tutar */
   unknownMethod: number;
   records: MatchRecord[];
@@ -326,10 +346,10 @@ export interface DayDetail {
   differenceNotes: string | null;
 }
 
-const appTotals = (units: Unit[], coversAll: boolean): Totals => {
-  const of = (group: MethodGroup) => (coversAll || group === 'card' ? units.filter((u) => u.shape === 'group' && u.group === group).reduce((n, u) => n + u.amount, 0) : 0);
-  const [cash, card, other] = [of('cash'), of('card'), of('other')];
-  return { cash, card, other, total: cash + card + other };
+const appTotals = (units: Unit[], pos: PosTotals): Totals => {
+  const of = (group: SaleMethodGroup) => (pos.coversAll || group === 'card' ? units.filter((u) => u.shape === 'group' && u.group === group).reduce((n, u) => n + u.amount, 0) : 0);
+  const [cash, card, other, credit] = [of('cash'), of('card'), of('other'), of('credit')];
+  return { cash, card, other, credit, total: cash + card + other + (comparesCredit(pos) ? credit : 0) };
 };
 const compared = (pos: PosTotals) => (pos.coversAll ? pos.total : pos.card);
 
@@ -353,13 +373,14 @@ export async function getDayDetail(db: Db, day: Day, branchId: number): Promise<
     if (!r.confirmed && r.status !== 'matched') counts.unresolved++;
   }
   const { unlinked } = planDay(state);
-  const app = appTotals(state.units, state.coversAll);
+  const app = appTotals(state.units, pos);
   const reviews = records.filter((r) => r.status === 'manual_review' && !r.confirmed && r.tx);
   const recordOf = new Map(reviews.map((r) => [r.tx!.id, r.id]));
   return {
     day, branchId, reports: state.reports, coversAll: state.coversAll, hasTransactions: state.txs.length > 0, hasTotalsOnly: state.hasTotalsOnly,
     mixedTypes: state.coversAll && state.reports.some((r) => r.report_type === 'pos'),
-    pos, app, difference: compared(pos) - app.total, unknownMethod: compared(pos) - (pos.coversAll ? pos.cash + pos.card + pos.other : pos.card),
+    pos, app, difference: compared(pos) - app.total, creditLeftOut: creditLeftOut(pos, app),
+    unknownMethod: compared(pos) - (pos.coversAll ? pos.cash + pos.card + pos.other + (pos.credit ?? 0) : pos.card),
     records, counts, unlinked: { count: unlinked.length, total: unlinked.reduce((n, u) => n + u.amount, 0) },
     suggestions: suggestByTime(reviews.map((r) => ({ tx: r.tx!, candidates: r.candidates }))).map((s) => ({ recordId: recordOf.get(s.posId)!, unitKey: s.unitKey })),
     units: state.units, differenceReason: note?.difference_reason ?? null, differenceNotes: note?.notes ?? null,
@@ -409,7 +430,7 @@ const requireReason = (reason: Reason) => {
 
 async function linkInTx(tx: Db, recordId: number, unitKey: string, reason: Reason | null, notes?: string): Promise<{ day: Day; branch_id: number }> {
   const record = await requireRecord(tx, recordId);
-  if (record.pos_transaction_id === null) throw new AppError('Yalnızca POS satırı bir satışla eşleştirilebilir.');
+  if (record.pos_transaction_id === null) throw new AppError('Yalnızca POS satırı bir uygulama kaydıyla eşleştirilebilir.');
   const row = (await tx.get<{ amount: number }>('SELECT amount FROM pos_transactions WHERE id = ?', [record.pos_transaction_id]))!;
   const units = await getUnits(tx, record.day, record.branch_id);
   const unit = units.find((u) => u.key === unitKey);
@@ -417,7 +438,7 @@ async function linkInTx(tx: Db, recordId: number, unitKey: string, reason: Reaso
   for (const other of await getRecords(tx, record.day, record.branch_id)) {
     const held = other.unit_key === null || other.id === recordId ? undefined : units.find((u) => u.key === other.unit_key);
     if (!held?.atoms.some((a) => unit.atoms.includes(a))) continue;
-    if (other.is_confirmed && other.pos_transaction_id !== null) throw new AppError('Seçilen satış başka bir POS satırıyla eşleştirilmiş. Önce onu geri alın.');
+    if (other.is_confirmed && other.pos_transaction_id !== null) throw new AppError('Seçilen kayıt başka bir POS satırıyla eşleştirilmiş. Önce onu geri alın.');
     // Otomatik eşleşme yeniden hesaplanır; "POS'ta yok" açıklaması artık geçersizdir
     await tx.run('DELETE FROM reconciliation_records WHERE id = ?', [other.id]);
   }
@@ -444,6 +465,22 @@ export function linkMany(db: Db, pairs: { recordId: number; unitKey: string }[])
     }
     for (const { day, branch_id } of days.values()) await writeDay(tx, day, branch_id);
     return pairs.length;
+  });
+}
+
+/** Karşılığı olmayan POS satırını aynı işlemde veresiye tahsilatı olarak yazar ve satıra bağlar. */
+export function collectForRecord(db: Db, recordId: number, input: { customerId: number; method: PaymentMethod; at: number; allowCredit?: boolean }): Promise<EntryResult> {
+  return db.tx(async (tx) => {
+    const record = await requireRecord(tx, recordId);
+    const row = record.pos_transaction_id === null ? null : await tx.get<{ amount: number; number: string | null; group: SaleMethodGroup | null }>(
+      `SELECT amount, transaction_number AS number, CASE WHEN is_credit THEN 'credit' ELSE method_group END AS "group" FROM pos_transactions WHERE id = ?`, [record.pos_transaction_id]);
+    if (!row || record.is_confirmed || record.match_status !== 'missing_in_app') throw new AppError('Bu POS satırı artık beklemiyor.');
+    if (row.group && row.group !== methodGroup(input.method)) throw new AppError('Ödeme yöntemi POS satırıyla uyuşmuyor.');
+    if (toDay(input.at) !== record.day) throw new AppError('Tahsilat, POS satırının gününe yazılmalı.');
+    const entry = await collectPayment(tx, { ...input, amount: row.amount, reference: row.number ?? undefined, branchId: record.branch_id });
+    const { day, branch_id } = await linkInTx(tx, recordId, `collection:${entry.id}:${methodGroup(input.method)}`, null);
+    await writeDay(tx, day, branch_id);
+    return entry;
   });
 }
 

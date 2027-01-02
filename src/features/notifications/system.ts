@@ -10,7 +10,7 @@ export const systemNotificationsAvailable = true;
 
 const PREFIX = 'stok-plan:';
 const CHANNEL_NAMES: Record<Channel, string> = {
-  stock: 'Stok uyarıları', expiry: 'Son kullanma tarihi', dayend: 'Gün sonu hatırlatması', pos: 'POS mutabakatı', price: 'Fiyat değişiklikleri', backup: 'Yedek hatırlatması',
+  stock: 'Stok uyarıları', expiry: 'Son kullanma tarihi', dayend: 'Gün sonu hatırlatması', pos: 'POS mutabakatı', price: 'Fiyat değişiklikleri', backup: 'Yedek hatırlatması', credit: 'Ödeme sözü hatırlatması',
 };
 
 export type Permission = 'granted' | 'ask' | 'denied';

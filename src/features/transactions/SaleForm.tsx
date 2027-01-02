@@ -10,19 +10,20 @@ import type { Resumed } from '@/features/drafts/resume';
 import { SALE_DRAFT, type SaleDraft } from '@/features/drafts/types';
 import { confirmLeave, useDraft } from '@/features/drafts/useDraft';
 import { getExpiredQuantities } from '@/services/batches';
+import { creditAfter, getCustomer } from '@/services/customers';
 import { PAYMENT_LABELS } from '@/services/domain';
 import { effectivePrice, type Product } from '@/services/products';
 import { saveOnce } from '@/services/drafts';
 import { createSale, getBackdateWarnings } from '@/services/sales';
 import { getSettings } from '@/services/settings';
 import { colors, spacing } from '@/theme';
-import { Button, Card, Chip, confirm, EmptyState, IconButton, InfoRow, MoneyField, Notice, ProductImage, Screen, Txt, useAction, useBranches, useQuery } from '@/ui';
+import { Button, Card, Chip, confirm, EmptyState, IconButton, InfoRow, ListRow, MoneyField, Notice, ProductImage, Screen, Txt, useAction, useBranches, useQuery } from '@/ui';
 
 import { readCart, type CartLine, type DiscountKind } from './cart';
 import { BACKDATE_NOW, readMoment, referenceFor, type ExpectedSale, type MomentInput } from './moment';
 import { MomentField } from './MomentField';
 import { DiscountInput, Expander, QtyStepper, ResultView } from './parts';
-import { initialPayment, type PaymentDraft } from './payment';
+import { initialPayment, withCredit, type PaymentDraft } from './payment';
 import { PaymentStep, type PaymentResult } from './PaymentStep';
 import { ProductEntry } from './ProductEntry';
 import { getProducts, listFrequentProducts } from './queries';
@@ -47,9 +48,10 @@ export function SaleForm({ initial, initialBranchId, initialMoment = BACKDATE_NO
   const [payment, setPayment] = useState<PaymentDraft | null>(draft?.payment ?? null);
   const [step, setStep] = useState<'cart' | 'payment'>('cart');
   const [leaving, setLeaving] = useState(false);
-  const [saved, setSaved] = useState<{ id: number; total: number; change: number; at?: number; closed?: 'all' | 'branch' | null } | null>(null);
+  const [saved, setSaved] = useState<{ customer?: { id: number; name: string; credit: number; paid: number; balance: number }; id: number; total: number; change: number; at?: number; closed?: 'all' | 'branch' | null } | null>(null);
+  const [customerId, setCustomerId] = useState(draft?.customerId ?? null);
   const [moment, setMoment] = useState(draft?.moment ?? initialMoment);
-  const session = useDraft(SALE_DRAFT, scope, resumed?.id, lines.length > 0 ? { branchId, lines, discount, discountKind, moment, expected, payment } : null);
+  const session = useDraft(SALE_DRAFT, scope, resumed?.id, lines.length > 0 ? { branchId, lines, discount, discountKind, moment, expected, payment, customerId } : null);
   const { busy, run } = useAction();
   const branches = useBranches();
   const branchName = branches?.multi ? branches.branches.find((b) => b.id === branchId)?.name : undefined;
@@ -61,6 +63,8 @@ export function SaleForm({ initial, initialBranchId, initialMoment = BACKDATE_NO
   }), [ids.join(), branchId]);
   const { past, at, error: momentError } = readMoment(moment);
   const backdate = useQuery(async (db) => (at === undefined ? null : getBackdateWarnings(db, { at, branchId, productIds: ids })), [at, branchId, ids.join()]).data;
+  const found = useQuery(async (db) => (customerId === null ? null : getCustomer(db, customerId)), [customerId]).data;
+  const customer = found && found.id === customerId ? found : null;
   const frequent = useQuery((db) => listFrequentProducts(db));
 
   usePreventRemove(lines.length > 0 && !saved && !leaving, ({ repeat }) => {
@@ -106,18 +110,30 @@ export function SaleForm({ initial, initialBranchId, initialMoment = BACKDATE_NO
   const elsewhere = !!expected && (expected.branchId !== branchId || (!momentError && expected.day !== toDay(at)));
   const gap = expected ? totals.total - expected.amount : 0;
 
-  const save = async ({ payments, note, change }: PaymentResult) => {
-    const id = await run((db) => saveOnce(db, session.id, (tx) => createSale(tx, { branchId, at, items: cart.items, discount: cart.discount, payments, note })));
+  const save = async ({ payments, credit, note, change }: PaymentResult, buyer: number | null) => {
+    // Sınır ve yeni borç, ekrandaki değil kayıt anındaki bakiyeyle hesaplanır.
+    const current = await run(async (db) => ({ customer: buyer === null ? null : await getCustomer(db, buyer) }));
+    if (!current) return;
+    const after = current.customer && creditAfter(current.customer, credit);
+    if (after?.overLimit && !(await confirm({
+      title: 'Veresiye sınırı aşılsın mı?', confirmLabel: 'Yine de yaz',
+      message: `${current.customer!.name} için sınır ${formatMoney(current.customer!.credit_limit!)}. Bu satışla borç ${formatMoney(after.balance)} olur.`,
+    }))) return;
+    const id = await run((db) => saveOnce(db, session.id, (tx) => createSale(tx, { branchId, at, customerId: buyer, items: cart.items, discount: cart.discount, payments, note })));
     if (id === undefined) return;
     session.finish();
-    setSaved({ id, total: totals.total, change, at, closed: backdate?.closed });
+    setSaved({
+      id, total: totals.total, change, at, closed: backdate?.closed,
+      customer: current.customer && after ? { id: current.customer.id, name: current.customer.name, credit, paid: totals.total - credit, balance: after.balance } : undefined,
+    });
   };
+  const openPayment = (next: PaymentDraft) => { setPayment(next); setStep('payment'); };
   const quickPay = async (method: 'cash' | 'credit_card') => {
     if (at !== undefined && !(await confirm({
       title: `${pastDay} ${formatTime(at)} tarihine yazılsın mı?`, confirmLabel: 'Kaydet',
       message: [`${formatMoney(totals.total)}, ${PAYMENT_LABELS[method].toLocaleLowerCase('tr')}.`, gap ? `POS tutarından ${formatMoney(Math.abs(gap))} ${gap > 0 ? 'fazla' : 'eksik'}.` : '', ...pastNotes].filter(Boolean).join('\n\n'),
     }))) return;
-    await save({ payments: totals.total > 0 ? [{ method, amount: totals.total, reference: referenceFor(expected, method) }] : [], note: '', change: 0 });
+    await save({ payments: totals.total > 0 ? [{ method, amount: totals.total, reference: referenceFor(expected, method) }] : [], credit: 0, note: '', change: 0 }, null);
   };
 
   if (saved) {
@@ -130,6 +146,13 @@ export function SaleForm({ initial, initialBranchId, initialMoment = BACKDATE_NO
       <>
         <Stack.Screen options={{ title: 'Satış tamamlandı' }} />
         <ResultView title="Satış kaydedildi" amount={saved.total} highlight={saved.change > 0 ? { label: 'Para üstü', value: formatMoney(saved.change) } : undefined} message={branchName ? `${branchName} stoku güncellendi.` : 'Stok güncellendi.'}
+          details={saved.customer ? (
+            <Card style={styles.customer}>
+              <ListRow icon="person-outline" title={saved.customer.name} chevron onPress={() => router.push({ pathname: '/customer/[id]', params: { id: saved.customer!.id } })}
+                subtitle={saved.customer.credit > 0 ? `Veresiye ${formatMoney(saved.customer.credit)}${saved.customer.paid > 0 ? `, alınan ${formatMoney(saved.customer.paid)}` : ''}` : 'Deftere borç yazılmadı'} />
+              {saved.customer.credit > 0 ? <InfoRow label={saved.customer.balance < 0 ? 'Yeni alacağı' : 'Yeni borcu'} value={formatMoney(Math.abs(saved.customer.balance))} strong /> : null}
+            </Card>
+          ) : undefined}
           notice={saved.at === undefined ? undefined : `${formatDay(savedDay!)} ${formatTime(saved.at)} tarihine yazıldı.${saved.closed ? ' O günün gün sonu arşivi değişmedi.' : ''}`}
           extra={saved.closed ? { label: 'O günün gün sonunu yeniden al', onPress: () => router.replace({ pathname: '/day-end', params: { day: savedDay, ...(saved.closed === 'branch' ? { branch: branchId } : {}) } }) } : undefined}
           again={expected ? { label: 'Mutabakata dön', icon: 'arrow-back', onPress: back } : { label: 'Yeni satış', onPress: onRestart }} view={{ label: 'Satışı görüntüle', onPress: () => router.replace(`/sale/${saved.id}`) }} />
@@ -140,8 +163,8 @@ export function SaleForm({ initial, initialBranchId, initialMoment = BACKDATE_NO
     return (
       <>
         <Stack.Screen options={{ title: 'Ödeme' }} />
-        <PaymentStep value={payment} onChange={setPayment} total={totals.total} branchName={branchName} busy={busy} expected={expected}
-          past={at === undefined ? undefined : { day: formatDayShort(toDay(at)), text: pastText }} onSubmit={(result) => void save(result)} />
+        <PaymentStep value={payment} onChange={setPayment} total={totals.total} branchName={branchName} busy={busy} expected={expected} customerId={customerId} customer={customer} onCustomer={setCustomerId}
+          past={at === undefined ? undefined : { day: formatDayShort(toDay(at)), text: pastText }} onSubmit={(result) => void save(result, customerId)} />
       </>
     );
   }
@@ -170,7 +193,10 @@ export function SaleForm({ initial, initialBranchId, initialMoment = BACKDATE_NO
           <Button kind={expected?.method && expected.method !== 'cash' ? 'secondary' : 'primary'} title="Nakit" icon="cash-outline" loading={busy} disabled={!ready} onPress={() => void quickPay('cash')} style={styles.flex} />
           <Button kind={expected?.method && expected.method !== 'credit_card' ? 'secondary' : 'primary'} title="Kredi kartı" icon="card-outline" loading={busy} disabled={!ready} onPress={() => void quickPay('credit_card')} style={styles.flex} />
         </View>
-        <Button kind="secondary" title="Para üstü, bölünmüş ve diğer ödemeler" disabled={!ready || busy} onPress={() => { setPayment(payment ?? initialPayment(expected, totals.total)); setStep('payment'); }} />
+        <View style={styles.row}>
+          <Button kind={expected?.method === 'credit' ? 'primary' : 'secondary'} title={customer ? `Veresiye · ${customer.name}` : 'Veresiye'} icon="book-outline" disabled={!ready || busy} onPress={() => openPayment(withCredit(payment ?? initialPayment(expected, totals.total)))} style={styles.flex} />
+          <Button kind="secondary" title="Para üstü ve diğer" disabled={!ready || busy} onPress={() => openPayment(payment ?? initialPayment(expected, totals.total))} style={styles.flex} />
+        </View>
       </>
     ) : undefined}>
       <Stack.Screen options={{ title: past ? 'Geçmiş tarihli satış' : 'Yeni satış' }} />
@@ -276,5 +302,6 @@ const styles = StyleSheet.create({
   frequent: { gap: spacing.sm },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   expired: { minHeight: 44 },
+  customer: { paddingVertical: spacing.sm },
   edit: { gap: spacing.md, borderTopWidth: 1, borderColor: colors.border, paddingTop: spacing.md },
 });

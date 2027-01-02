@@ -4,7 +4,8 @@ import { FlatList, Pressable, View } from 'react-native';
 import { daysLabel, EXPIRY_TONES } from '@/features/batches/labels';
 import { getUnresolvedPosDays } from '@/features/reports/queries';
 import { formatDay } from '@/lib/dates';
-import { formatQty } from '@/lib/numbers';
+import { formatMoney, formatQty } from '@/lib/numbers';
+import { listCustomers, type CustomerRow } from '@/services/customers';
 import { getBackupState, type BackupState } from '@/services/backupReminder';
 import { listExpiring, type ExpiringBatch, type ExpiryStatus } from '@/services/batches';
 import { listProducts, type Product } from '@/services/products';
@@ -17,6 +18,7 @@ type Item =
   | { kind: 'batch'; key: string; batch: ExpiringBatch }
   | { kind: 'product'; key: string; product: Product }
   | { kind: 'backup'; key: string; alert: NonNullable<BackupState['alert']> }
+  | { kind: 'promise'; key: string; customer: CustomerRow }
   | { kind: 'pos'; key: string; day: string; branch_id: number; branch_name: string; count: number };
 
 export default function AlertsScreen() {
@@ -27,6 +29,7 @@ export default function AlertsScreen() {
     const critical = await listProducts(db, { stock: 'critical', limit: -1 });
     const pos = await getUnresolvedPosDays(db);
     const expiring = await listExpiring(db);
+    const promises = await listCustomers(db, { filter: 'promise', sort: 'oldest' });
     const { alert } = await getBackupState(db, await getSettings(db));
     const section = (title: string, items: Item[], status?: ExpiryStatus): Item[] => (items.length ? [{ kind: 'heading', key: title, title: `${title} (${items.length})`, status }, ...items] : []);
     const batches = (title: string, status: ExpiryStatus) =>
@@ -39,6 +42,7 @@ export default function AlertsScreen() {
       ...section('Stokta yok', out.map(product)),
       ...section('Kritik stok', critical.map(product)),
       ...batches('Tarihi yaklaşan', 'soon'),
+      ...section('Ödeme sözü geçen', promises.map((customer) => ({ kind: 'promise', key: `c${customer.id}`, customer }))),
       ...section('Çözülmemiş POS günleri', pos.map((d) => ({ kind: 'pos', key: `d${d.day}-${d.branch_id}`, ...d }))),
     ];
   });
@@ -50,7 +54,7 @@ export default function AlertsScreen() {
           data={data}
           keyExtractor={(i) => i.key}
           contentContainerStyle={{ padding: spacing.lg, gap: spacing.sm }}
-          ListEmptyComponent={<EmptyState icon="checkmark-circle-outline" title="Uyarı yok" message="Tükenen, kritik seviyeye inen veya tarihi yaklaşan ürünler, çözülmemiş POS kayıtları ve geciken yedek burada görünür." />}
+          ListEmptyComponent={<EmptyState icon="checkmark-circle-outline" title="Uyarı yok" message="Tükenen, kritik seviyeye inen veya tarihi yaklaşan ürünler, çözülmemiş POS kayıtları, günü geçen ödeme sözleri ve geciken yedek burada görünür." />}
           renderItem={({ item }) => {
             if (item.kind === 'heading') {
               const { status } = item;
@@ -78,6 +82,14 @@ export default function AlertsScreen() {
               return (
                 <Card style={{ paddingVertical: spacing.xs }}>
                   <ListRow icon="cloud-offline-outline" iconTone="warning" title={item.alert.title} subtitle={item.alert.subtitle} chevron onPress={() => router.push('/settings/backup')} />
+                </Card>
+              );
+            }
+            if (item.kind === 'promise') {
+              const { customer: c } = item;
+              return (
+                <Card style={{ paddingVertical: spacing.xs }}>
+                  <ListRow icon="book-outline" iconTone="warning" title={c.name} subtitle={`Ödeme sözü ${formatDay(c.promised_day!)}`} value={formatMoney(c.balance)} chevron onPress={() => router.push({ pathname: '/customer/[id]', params: { id: String(c.id) } })} />
                 </Card>
               );
             }

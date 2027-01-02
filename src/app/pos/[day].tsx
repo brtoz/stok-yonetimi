@@ -111,10 +111,14 @@ function Summary({ detail }: { detail: DayDetail }) {
   const { busy, run } = useAction();
   const [editing, setEditing] = useState(false);
   const { pos, app, difference, coversAll, unknownMethod } = detail;
+  const entries = detail.units.filter((u) => u.shape === 'group' && u.saleId === null && (coversAll || u.group === 'card'));
+  const sum = (kind: string) => entries.filter((u) => u.kind.startsWith(kind)).reduce((n, u) => n + u.amount, 0);
+  const [collected, paidBack] = [sum('collection'), -sum('payback')];
   const note = [reasonLabel(detail.differenceReason), detail.differenceNotes].filter(Boolean).join(': ');
   const rows = [
     ...(coversAll ? [
       { label: 'Nakit', pos: pos.cash, app: app.cash }, { label: 'Kart', pos: pos.card, app: app.card }, { label: 'Diğer', pos: pos.other, app: app.other },
+      ...(pos.credit ? [{ label: 'Veresiye', pos: pos.credit, app: app.credit }] : []),
     ].filter((r) => r.pos || r.app) : []),
   ];
   const save = async (reason: Parameters<typeof saveDayNote>[3], notes: string) => {
@@ -130,7 +134,9 @@ function Summary({ detail }: { detail: DayDetail }) {
       {unknownMethod ? <Line cells={['Belirsiz', formatMoney(unknownMethod, false), '', '']} /> : null}
       {rows.length ? <Divider /> : null}
       <Line cells={[coversAll ? 'Toplam' : 'Kart', formatMoney(coversAll ? pos.total : pos.card, false), formatMoney(app.total, false), formatMoney(difference, false)]} strong color={difference ? colors.danger : toneColors.success.fg} />
-      {coversAll ? null : <Txt variant="small">POS raporu yalnızca kartlı satışlarla karşılaştırılır.</Txt>}
+      {coversAll ? null : <Txt variant="small">POS raporu yalnızca kartlı ödemelerle karşılaştırılır.</Txt>}
+      {collected ? <Txt variant="small">Uygulama tutarına {formatMoney(collected)} veresiye tahsilatı dahildir{paidBack ? `, müşterilere geri verilen ${formatMoney(paidBack)} düşülmüştür` : ''}.</Txt> : paidBack ? <Txt variant="small">Müşterilere geri verilen {formatMoney(paidBack)} uygulama tutarından düşülmüştür.</Txt> : null}
+      {detail.creditLeftOut ? <Txt variant="small">{formatMoney(detail.creditLeftOut)} veresiye satış raporda ayrı listelenmediği için farka katılmadı.</Txt> : null}
       {unknownMethod ? <Txt variant="small">Raporda ödeme yöntemi belli olmayan tutar olduğu için yöntem bazında fark hesaplanmadı.</Txt> : null}
       {note ? <Notice tone="neutral" icon="chatbubble-outline" text={note} /> : null}
       {difference || note ? <Button kind="secondary" title={note ? 'Fark açıklamasını düzenle' : 'Farkı açıkla'} onPress={() => setEditing(true)} /> : null}

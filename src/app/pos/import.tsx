@@ -10,7 +10,7 @@ import { pickReportFile, type PickedFile } from '@/features/pos/pickFile';
 import { countDuplicates, importTransactions, type ImportResult } from '@/features/pos/service';
 import { formatDay, formatDayShort, toDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/numbers';
-import { METHOD_GROUP_LABELS } from '@/services/domain';
+import { isCreditText, METHOD_GROUP_LABELS } from '@/services/domain';
 import { colors, spacing } from '@/theme';
 import {
   Badge, BranchField, Button, Card, DateField, Divider, EmptyState, InfoRow, ListRow, Notice, Screen, Section, Segmented, SelectField, Sheet, SwitchRow, toast, Txt, useAction, useBranches, useQuery,
@@ -110,7 +110,7 @@ function ImportForm({ file, picking, onPick, onDone }: { file: PickedFile; picki
       <BranchField label="Raporun şubesi" value={branchId ?? null} onChange={setChosenBranch} />
       <Section title="Rapor türü">
         <Segmented options={TYPES} value={type} onChange={setType} />
-        <Txt variant="small">{type === 'pos' ? 'Bütün işlemler kart sayılır, yalnızca kartlı satışlarla karşılaştırılır.' : 'Nakit, kart ve diğer ödemelerin tamamıyla karşılaştırılır.'}</Txt>
+        <Txt variant="small">{type === 'pos' ? 'Bütün işlemler kart sayılır, yalnızca kartla alınan ödemelerle karşılaştırılır.' : 'Nakit, kart ve diğer ödemelerin tamamıyla karşılaştırılır.'}</Txt>
         {mapping.date === null && ready ? <DateField label="Rapor tarihi (dosyada tarih sütunu yok)" value={day} max={toDay()} onChange={setDay} /> : null}
       </Section>
 
@@ -178,7 +178,7 @@ function sample(rows: PickedFile['tables'][number]['rows'], header: number | nul
 
 const PreviewRow = ({ row, type }: { row: PosRow; type: ReportType }) => (
   <ListRow title={`${formatDayShort(row.day)}${row.minutes === null ? '' : ` ${formatMinutes(row.minutes)}`}`}
-    subtitle={[row.amount < 0 ? 'İade' : null, row.number ? `No ${row.number}` : null, row.group ? METHOD_GROUP_LABELS[row.group] : type === 'pos' ? 'Kart' : 'Yöntemi belirsiz'].filter(Boolean).join(' · ')}
+    subtitle={[row.amount < 0 ? 'İade' : null, row.number ? `No ${row.number}` : null, isCreditText(row.rawMethod) ? METHOD_GROUP_LABELS.credit : row.group ? METHOD_GROUP_LABELS[row.group] : type === 'pos' ? 'Kart' : 'Yöntemi belirsiz'].filter(Boolean).join(' · ')}
     value={formatMoney(row.amount)} />
 );
 const SkippedLine = ({ item }: { item: SkippedRow }) => (

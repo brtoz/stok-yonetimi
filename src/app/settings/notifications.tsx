@@ -18,6 +18,7 @@ const TIMED_KINDS: [NotificationKind, string, string][] = [
   ['expiry_today', 'SKT bugün doluyor', 'Son kullanma tarihinin olduğu gün'],
   ['pos', 'Eşleşmeyen POS kaydı', 'Bildirimi açana kadar günde bir kez'],
   ['backup', 'Yedek hatırlatması', 'Yedek geciktiğinde ya da Drive yedeği alınamadığında'],
+  ['promise', 'Geçen ödeme sözü', 'Veresiye müşterisinin söz verdiği günün ertesinde'],
 ];
 
 export default function NotificationSettingsScreen() {
@@ -89,7 +90,7 @@ function Form({ settings }: { settings: Settings }) {
       <Section title="Seçtiğiniz saatte bildirilenler">
         <Card style={styles.group}>
           {TIMED_KINDS.map(kindRow)}
-          {timeField('notifyTime', 'SKT, POS ve yedek saati', 'Aynı günün SKT ve POS uyarıları tek bildirimde toplanır.')}
+          {timeField('notifyTime', 'SKT, POS, yedek ve ödeme sözü saati', 'Aynı günün SKT ve POS uyarıları tek bildirimde toplanır.')}
           {kindRow(['day_end', 'Gün sonu hatırlatması', 'Gün sonu alındıysa o gün bildirim gelmez'])}
           {timeField('dayEndTime', 'Gün sonu saati', 'Genelde kapanışa yakın bir saat uygundur.')}
           {dirty ? <Button title="Saatleri kaydet" loading={busy} disabled={!parsed.notifyTime || !parsed.dayEndTime} onPress={saveTimes} /> : null}

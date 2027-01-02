@@ -48,7 +48,8 @@ export interface DataSummary {
   /** Aktif ürün */
   products: number;
   sales: number;
-  /** Pasifler dahil ürün + stok hareketi + tedarikçi; 0 ise telefonda henüz iş kaydı yoktur */
+  customers: number;
+  /** Pasifler dahil ürün + stok hareketi + tedarikçi + müşteri; 0 ise telefonda henüz iş kaydı yoktur */
   records: number;
   firstRecordAt: number | null;
   lastSaleAt: number | null;
@@ -61,15 +62,17 @@ export async function readSummary(raw: Pick<RawDriver, 'all'>, since = 0): Promi
   const [row] = await raw.all<DataSummary>(
     `SELECT (SELECT COUNT(*) FROM products WHERE is_active = 1) AS products,
             (SELECT COUNT(*) FROM sales) AS sales,
-            (SELECT COUNT(*) FROM products) + (SELECT COUNT(*) FROM stock_movements) + (SELECT COUNT(*) FROM suppliers) AS records,
-            (SELECT MIN(created_at) FROM products) AS firstRecordAt,
+            (SELECT COUNT(*) FROM customers) AS customers,
+            (SELECT COUNT(*) FROM products) + (SELECT COUNT(*) FROM stock_movements) + (SELECT COUNT(*) FROM suppliers) + (SELECT COUNT(*) FROM customers) AS records,
+            (SELECT MIN(at) FROM (SELECT MIN(created_at) AS at FROM products UNION ALL SELECT MIN(created_at) FROM customers)) AS firstRecordAt,
             (SELECT MAX(sale_at) FROM sales) AS lastSaleAt,
             (SELECT MAX(at) FROM (
                SELECT MAX(created_at) AS at FROM stock_movements UNION ALL SELECT MAX(updated_at) FROM products
                UNION ALL SELECT MAX(created_at) FROM sales UNION ALL SELECT MAX(cancelled_at) FROM sales
                UNION ALL SELECT MAX(created_at) FROM sale_returns UNION ALL SELECT MAX(created_at) FROM purchases
                UNION ALL SELECT MAX(created_at) FROM suppliers UNION ALL SELECT MAX(created_at) FROM stock_counts
-               UNION ALL SELECT MAX(created_at) FROM day_closings UNION ALL SELECT MAX(created_at) FROM pos_reports)) AS lastRecordAt,
+               UNION ALL SELECT MAX(created_at) FROM day_closings UNION ALL SELECT MAX(created_at) FROM pos_reports
+               UNION ALL SELECT MAX(updated_at) FROM customers UNION ALL SELECT MAX(created_at) FROM customer_entries UNION ALL SELECT MAX(cancelled_at) FROM customer_entries)) AS lastRecordAt,
             (SELECT COUNT(*) FROM sales WHERE created_at > ?) AS newSales`, [since]);
   return row;
 }

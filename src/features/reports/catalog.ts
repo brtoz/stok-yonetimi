@@ -2,12 +2,12 @@ import { periodRange, type DayRange, type Period } from '@/lib/dates';
 import type { Tone } from '@/theme';
 import type { IconName } from '@/ui';
 
-export const REPORT_TYPES = ['daily', 'weekly', 'monthly', 'yearly', 'products', 'categories', 'profit', 'purchases', 'stock', 'returns', 'pos', 'branches', 'expiry'] as const;
+export const REPORT_TYPES = ['daily', 'weekly', 'monthly', 'yearly', 'products', 'categories', 'profit', 'purchases', 'stock', 'returns', 'pos', 'branches', 'expiry', 'receivables'] as const;
 export type ReportType = (typeof REPORT_TYPES)[number];
 export const isReportType = (value: unknown): value is ReportType => REPORT_TYPES.includes(value as ReportType);
 
 export const REPORTS: Record<ReportType, { title: string; description: string; icon: IconName; tone?: Tone; period: Period }> = {
-  daily: { title: 'Günlük satış raporu', description: 'Seçilen günün cirosu, tahsilatı ve ürünleri', icon: 'today-outline', period: 'day' },
+  daily: { title: 'Günlük satış raporu', description: 'Seçilen günün cirosu, ödemeleri ve ürünleri', icon: 'today-outline', period: 'day' },
   weekly: { title: 'Haftalık satış raporu', description: 'Pazartesiden pazara, gün gün', icon: 'calendar-outline', period: 'week' },
   monthly: { title: 'Aylık satış raporu', description: 'Ay içindeki günlük ciro', icon: 'calendar-number-outline', period: 'month' },
   yearly: { title: 'Yıllık satış raporu', description: 'Aylara göre ciro ve kâr', icon: 'bar-chart-outline', period: 'year' },
@@ -20,11 +20,13 @@ export const REPORTS: Record<ReportType, { title: string; description: string; i
   pos: { title: 'POS eşleştirme raporu', description: 'Uygulama ve POS toplamları, farklar', icon: 'card-outline', period: 'month' },
   branches: { title: 'Şube karşılaştırma raporu', description: 'Şubelerin cirosu, kârı ve stok değeri yan yana', icon: 'git-compare-outline', period: 'month' },
   expiry: { title: 'Son kullanma tarihi raporu', description: 'Tarihi geçen ve yaklaşan partiler, risk altındaki maliyet', icon: 'hourglass-outline', tone: 'warning', period: 'day' },
+  receivables: { title: 'Veresiye alacak raporu', description: 'Müşterilerin borcu ve borcun yaşı', icon: 'book-outline', period: 'day' },
 };
 export const REPORT_GROUPS: { title: string; types: ReportType[] }[] = [
   { title: 'Satış', types: ['daily', 'weekly', 'monthly', 'yearly'] },
   { title: 'Analiz', types: ['products', 'categories', 'profit', 'branches'] },
   { title: 'Alış ve stok', types: ['purchases', 'stock', 'expiry'] },
+  { title: 'Veresiye', types: ['receivables'] },
   { title: 'Kontrol', types: ['returns', 'pos'] },
 ];
 

@@ -5,6 +5,8 @@ import { strToU8, unzipSync, zipSync } from 'fflate';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Db, RawDriver } from '@/db/types';
+import { toDay } from '@/lib/dates';
+import { collectPayment, getBalance, saveCustomer } from '@/services/customers';
 import { createSale } from '@/services/sales';
 import { getSettings, updateSettings } from '@/services/settings';
 import { saveSupplier } from '@/services/suppliers';
@@ -207,6 +209,25 @@ describe('geri yükleme', () => {
     expect(await db.all('PRAGMA user_version')).toEqual([{ user_version: app_version() }]);
     expect(await db.all('SELECT product_id, quantity FROM product_stock')).toEqual([{ product_id: 1, quantity: 3000 }]);
   });
+  it('V2 yedeği geri yüklenir; veresiye defteri yedekle taşınır ve sonradan girilen tahsilat daha yeni sayılır', async () => {
+    await shop();
+    await restore(app, pick(zipSync({ 'stok.db': await v1Bytes(2) })));
+    expect(await db.all('PRAGMA user_version')).toEqual([{ user_version: app_version() }]);
+    expect(await names(db)).toEqual(['Eski ürün']);
+    const customer = await saveCustomer(db, { name: 'Ayşe Hanım', promisedDay: toDay() });
+    const productId = await addProduct(db, { initialStock: 5000 });
+    await createSale(db, { customerId: customer, items: [{ productId, quantity: 1000, unitPrice: 3000 }], payments: [{ method: 'credit', amount: 3000 }] });
+    const backup = await takeBackup(app);
+    await new Promise((r) => setTimeout(r, 5));
+    await collectPayment(db, { customerId: customer, amount: 1000, method: 'cash' });
+    const opened = await app.openBackup(pick(backup));
+    expect(opened.summary).toMatchObject({ customers: 1, sales: 1 });
+    expect(opened.live!.lastRecordAt!).toBeGreaterThan(opened.summary.lastRecordAt!);
+    await opened.close();
+    expect(await getBalance(db, customer)).toBe(2000);
+    await restore(app, pick(backup));
+    expect(await getBalance(db, customer)).toBe(3000);
+  });
 });
 
 const { migrate, SCHEMA_VERSION } = await import('@/db/schema');
@@ -220,15 +241,15 @@ function v1(path: string) {
   };
   return { sqlite, raw };
 }
-async function fillV1(path: string) {
+async function fillV1(path: string, version = 1) {
   const { sqlite, raw } = v1(path);
-  await migrate(raw, 1);
+  await migrate(raw, version);
   sqlite.exec(`INSERT INTO settings VALUES ('seeded', 'true');
     INSERT INTO products (name, search_name, stock_quantity, avg_cost_x100, created_at, updated_at) VALUES ('Eski ürün', 'eski urun', 3000, 200000, 1, 1);
     INSERT INTO stock_movements (product_id, movement_type, quantity, unit_cost_x100, cost_total, stock_after, day, created_at) VALUES (1, 'manual_in', 3000, 200000, 6000, 3000, '2026-01-01', 1);`);
   sqlite.close();
 }
-async function v1Bytes() { await fillV1(at('cache/v1.db')); return new Uint8Array(readFileSync(at('cache/v1.db'))); }
+async function v1Bytes(version = 1) { await fillV1(at('cache/v1.db'), version); return new Uint8Array(readFileSync(at('cache/v1.db'))); }
 
 describe('veritabanı açılamıyor', () => {
   const close = async () => { await app.withSqlite((s) => s.closeAsync()); app = await startApp(); };

@@ -3,6 +3,7 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { REPORT_TYPES } from '@/features/reports/catalog';
+import { addOpeningDebt, saveCustomer } from '@/services/customers';
 import { dayEndBranch, dayEndReport, posLines } from '@/features/reports/dayEnd';
 import { loadReport, trendRange } from '@/features/reports/load';
 import { getPosDays, unitTotals } from '@/features/reports/queries';
@@ -124,6 +125,7 @@ describe('raporlar', () => {
     await createPurchase(db, { items: [{ productId: b, quantity: 2000, unitPrice: 20_000, expiryDate: '2026-12-30', batchNumber: 'P1' }], paymentMethod: 'cash', paidAmount: 0 });
     const depot = await saveBranch(db, { name: 'Arka depo', kind: 'warehouse' });
     await transferStock(db, { fromBranchId: 1, toBranchId: depot, items: [{ productId: a, quantity: 5000 }] });
+    await addOpeningDebt(db, { customerId: await saveCustomer(db, { name: 'Ayşe Hanım' }), amount: 4250 });
     return { db, a, b, depot };
   }
 

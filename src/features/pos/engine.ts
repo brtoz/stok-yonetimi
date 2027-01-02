@@ -1,4 +1,4 @@
-import type { MethodGroup } from '@/services/domain';
+import type { CustomerEntryKind, SaleMethodGroup } from '@/services/domain';
 
 import { normalizeNumber } from './parse';
 
@@ -9,26 +9,36 @@ import { normalizeNumber } from './parse';
  * ya da daha çok atomu kapsar:
  *   sale:12:card      satışın kart ödemelerinin toplamı (asıl birim)
  *   sale:12:card#2    iki kartla ödenen satışta tek çekim
+ *   collection:5:card kartla alınan veresiye tahsilatı
+ *   sale:12:credit    satışın veresiye kısmı; yalnızca veresiyeyi listeleyen kasa raporunda aranır
  *   sale:12:all       bölünmüş ödemeli satışın tamamı (yöntemi belirsiz POS satırı için)
  * Ortak atomu olan iki birim aynı anda kullanılamaz.
  */
+type MoneyEntryKind = Extract<CustomerEntryKind, 'collection' | 'payback'>;
 export interface Fact {
-  kind: 'sale' | 'cancel' | 'return';
+  kind: 'sale' | 'cancel' | 'return' | MoneyEntryKind | `${MoneyEntryKind}_cancel`;
+  /** Satış, iade ya da veresiye kaydı */
   refId: number;
-  saleId: number;
-  group: MethodGroup;
+  /** Tahsilat ve para iadesinde null; onların yerine müşterisi vardır */
+  saleId: number | null;
+  customerId?: number | null;
+  customerName?: string | null;
+  group: SaleMethodGroup;
   amount: number;
   reference: string | null;
-  saleNumber: string;
+  saleNumber: string | null;
   minutes: number;
 }
 export interface Unit {
   key: string;
   shape: 'group' | 'part' | 'whole';
   kind: Fact['kind'];
-  saleId: number;
-  saleNumber: string;
-  group: MethodGroup | null;
+  refId: number;
+  saleId: number | null;
+  saleNumber: string | null;
+  customerId: number | null;
+  customerName: string | null;
+  group: SaleMethodGroup | null;
   amount: number;
   minutes: number;
   references: string[];
@@ -39,7 +49,7 @@ export interface EngineTx {
   number: string | null;
   minutes: number | null;
   amount: number;
-  group: MethodGroup | null;
+  group: SaleMethodGroup | null;
 }
 export type MatchStatus = 'matched' | 'amount_diff' | 'missing_in_app' | 'missing_in_pos' | 'manual_review';
 export interface Outcome {
@@ -63,12 +73,13 @@ export function buildUnits(facts: Fact[]): Unit[] {
     byRef.set(ref, [...(byRef.get(ref) ?? []), fact]);
   }
   for (const [ref, all] of byRef) {
-    const make = (key: string, shape: Unit['shape'], group: MethodGroup | null, parts: Fact[], atoms: string[]): Unit => ({
-      key, shape, group, atoms, kind: parts[0].kind, saleId: parts[0].saleId, saleNumber: parts[0].saleNumber, minutes: parts[0].minutes,
+    const make = (key: string, shape: Unit['shape'], group: SaleMethodGroup | null, parts: Fact[], atoms: string[]): Unit => ({
+      key, shape, group, atoms, kind: parts[0].kind, refId: parts[0].refId, saleId: parts[0].saleId, saleNumber: parts[0].saleNumber,
+      customerId: parts[0].customerId ?? null, customerName: parts[0].customerName ?? null, minutes: parts[0].minutes,
       amount: parts.reduce((sum, f) => sum + f.amount, 0),
       references: parts.map((f) => f.reference).filter((r): r is string => !!r),
     });
-    const groups = (['cash', 'card', 'other'] as const).map((group) => ({ group, facts: all.filter((f) => f.group === group) })).filter((g) => g.facts.length);
+    const groups = (['cash', 'card', 'other', 'credit'] as const).map((group) => ({ group, facts: all.filter((f) => f.group === group) })).filter((g) => g.facts.length);
     const everyAtom: string[] = [];
     for (const g of groups) {
       const atoms = g.facts.map((_, i) => `${ref}:${g.group}#${i + 1}`);
@@ -140,7 +151,7 @@ export function matchTransactions({ txs, units, fixed, allUnits = units }: Engin
   };
   for (const unit of units) {
     unit.references.forEach((r) => index(byReference, r, unit));
-    index(byNumber, unit.saleNumber, unit);
+    if (unit.saleNumber) index(byNumber, unit.saleNumber, unit);
   }
   const lookup = (tx: EngineTx) => {
     const key = normalizeNumber(tx.number);

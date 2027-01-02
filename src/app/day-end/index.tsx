@@ -8,6 +8,7 @@ import { ExportButton } from '@/features/reports/ExportButton';
 import { getBranchLabel, getClosingsOfDay } from '@/features/reports/queries';
 import { ReportList } from '@/features/reports/ReportList';
 import { addDays, formatDateTime, formatDay, isDay, toDay, type Day } from '@/lib/dates';
+import { formatMoney } from '@/lib/numbers';
 import { buildDayEnd, closeDay, getClosing, type DayEndData } from '@/services/dayEnd';
 import { getSettings } from '@/services/settings';
 import { spacing } from '@/theme';
@@ -87,6 +88,7 @@ export default function DayEndScreen() {
               <Card style={{ gap: 0 }}>
                 <InfoRow label="Kapsanan aralık" value={coverage(view.data)} />
                 <InfoRow label="Saat dilimi" value={view.data.timeZone} />
+                {view.data.cash ? <InfoRow label="Kasada olması gereken nakit" value={formatMoney(view.data.cash.expected)} /> : null}
                 <InfoRow label="POS farkı" value={view.data.posDifference === null ? 'Rapor yüklenmemiş' : differenceText(view.data.posDifference)} />
               </Card>
               <View style={{ flexDirection: 'row', gap: spacing.sm }}>
